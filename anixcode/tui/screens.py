@@ -295,20 +295,18 @@ class ThemeScreen(ModalScreen[str | None]):
 
     @on(OptionList.OptionHighlighted, "#theme-list")
     def _preview(self, event: OptionList.OptionHighlighted) -> None:
-        try:
+        import contextlib
+        with contextlib.suppress(Exception):
             self.app.theme = self.themes[event.option_index][0]
-        except Exception:
-            pass
 
     @on(OptionList.OptionSelected, "#theme-list")
     def _picked(self, event: OptionList.OptionSelected) -> None:
         self.dismiss(self.themes[event.option_index][0])
 
     def action_cancel(self) -> None:
-        try:
+        import contextlib
+        with contextlib.suppress(Exception):
             self.app.theme = self.original
-        except Exception:
-            pass
         self.dismiss(None)
 
 

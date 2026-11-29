@@ -195,14 +195,7 @@ class StdioConnection(Connection):
         assert self._proc is not None and self._proc.stdout is not None
         try:
             while line := await self._proc.stdout.readline():
-                try:
-                    msg = json.loads(line)
-                except ValueError:  # logs or a traceback printed to stdout: keep it for error messages
-                    text = line.decode("utf-8", errors="replace").strip()
-                    if text:
-                        self._stderr.append(f"stdout: {text}")
-                    continue
-                await self._dispatch(msg)
+                await self._handle_stdout_line(line)
         except (ValueError, OSError) as e:  # a line over the limit, a broken pipe
             self._stderr.append(f"stdout: {e}")
         finally:
@@ -213,6 +206,16 @@ class StdioConnection(Connection):
                 except asyncio.TimeoutError:
                     pass
             self._fail_all(McpError(f"the server stopped{self.detail()}"))
+
+    async def _handle_stdout_line(self, line: bytes) -> None:
+        try:
+            msg = json.loads(line)
+        except ValueError:  # logs or a traceback printed to stdout: keep it for error messages
+            text = line.decode("utf-8", errors="replace").strip()
+            if text:
+                self._stderr.append(f"stdout: {text}")
+            return
+        await self._dispatch(msg)
 
     async def _read_stderr(self) -> None:
         assert self._proc is not None and self._proc.stderr is not None
@@ -286,6 +289,27 @@ class HttpConnection(Connection):
             h["MCP-Protocol-Version"] = self.protocol
         return h
 
+    async def _consume_sse(self, r: httpx.Response, rid: Any) -> None:
+        async for data in _sse_events(r):
+            try:
+                parsed = json.loads(data)
+            except ValueError:
+                continue
+            await self._dispatch(parsed)
+            fut = self._pending.get(rid) if rid is not None else None
+            if fut is not None and fut.done():
+                break  # got our answer; don't wait for the server to close the stream
+
+    async def _consume_json(self, r: httpx.Response) -> None:
+        body = await r.aread()
+        if not body.strip():
+            return
+        try:
+            parsed = json.loads(body)
+        except ValueError:
+            raise McpError(f"the server did not answer with JSON: {body[:200]!r}") from None
+        await self._dispatch(parsed)
+
     async def _send(self, msg: dict[str, Any]) -> None:
         rid = msg.get("id") if "method" in msg else None
         try:
@@ -302,23 +326,9 @@ class HttpConnection(Connection):
                     hint = " (check the token in \"headers\")" if r.status_code in (401, 403) else ""
                     raise McpError(f"HTTP {r.status_code}{hint}: {body[:300]}")
                 if "text/event-stream" in r.headers.get("content-type", ""):
-                    async for data in _sse_events(r):
-                        try:
-                            parsed = json.loads(data)
-                        except ValueError:
-                            continue
-                        await self._dispatch(parsed)
-                        fut = self._pending.get(rid) if rid is not None else None
-                        if fut is not None and fut.done():
-                            break  # got our answer; don't wait for the server to close the stream
+                    await self._consume_sse(r, rid)
                 else:
-                    body = await r.aread()
-                    if body.strip():
-                        try:
-                            parsed = json.loads(body)
-                        except ValueError:
-                            raise McpError(f"the server did not answer with JSON: {body[:200]!r}") from None
-                        await self._dispatch(parsed)
+                    await self._consume_json(r)
         except httpx.HTTPError as e:
             raise McpError(f"{type(e).__name__}: {e}") from None
 

@@ -127,11 +127,12 @@ def custom_commands(root: Path | None, config_dir: Path | None) -> list[Command]
     out: dict[str, Command] = {}
     for folder, source in ((config_dir / "commands" if config_dir else None, "user"),
                            (root / ".anixcode" / "commands" if root else None, "project")):
-        if folder and folder.is_dir():
-            for f in sorted(folder.glob("*.md")):
-                cmd = _parse_file(f, source)
-                if cmd:
-                    out[cmd.name] = cmd  # project commands override user ones
+        if not (folder and folder.is_dir()):
+            continue
+        for f in sorted(folder.glob("*.md")):
+            cmd = _parse_file(f, source)
+            if cmd:
+                out[cmd.name] = cmd  # project commands override user ones
     return list(out.values())
 
 

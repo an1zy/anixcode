@@ -221,10 +221,11 @@ class GlobTool(Tool):
         try:
             for p in walk_files(base, deadline=time.monotonic() + self.TIME_LIMIT):
                 target = p.name if by_name else p.relative_to(base).as_posix()
-                if regex.fullmatch(target):
-                    found.append(p)
-                    if len(found) >= 5000:
-                        break
+                if not regex.fullmatch(target):
+                    continue
+                found.append(p)
+                if len(found) >= 5000:
+                    break
         except SearchTimeout:
             timed_out = True
 

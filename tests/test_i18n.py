@@ -12,9 +12,9 @@ def _tr_keys() -> set[str]:
     keys = set()
     for path in (ROOT / "anixcode").rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "tr" and node.args:
-                if isinstance(node.args[0], ast.Constant):
-                    keys.add(node.args[0].value)
+            is_tr = isinstance(node, ast.Call) and getattr(node.func, "id", "") == "tr" and node.args
+            if is_tr and isinstance(node.args[0], ast.Constant):
+                keys.add(node.args[0].value)
     return keys
 
 

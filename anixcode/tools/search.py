@@ -100,8 +100,9 @@ class GrepTool(Tool):
             except OSError:
                 continue
             for i, line in enumerate(text.splitlines(), 1):
-                if regex.search(line):
-                    out.append(f"{ctx.rel(p)}:{i}: {line.strip()[:300]}")
-                    if len(out) > LIMIT:
-                        return out
+                if not regex.search(line):
+                    continue
+                out.append(f"{ctx.rel(p)}:{i}: {line.strip()[:300]}")
+                if len(out) > LIMIT:
+                    return out
         return out

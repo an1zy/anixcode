@@ -127,4 +127,4 @@ def test_tools_after_compaction_still_work(tmp_path):
     session = Session(id="s", cwd=str(tmp_path))
     client = FakeClient([Completion(tool_calls=[call("read", path="f.txt")]), Completion(text="ok")])
     events = run(Agent(client, "m", tmp_path, Settings()), session, "read it")
-    assert [e for e in events if isinstance(e, ToolFinished)][0].result.error is False
+    assert not [e for e in events if isinstance(e, ToolFinished)][0].result.error

@@ -130,6 +130,28 @@ class AnimatedLogo(Static):
             self._theme_name = name
             self._gradient = Gradient(palette(self.app))
 
+    def _render_cell(self, r: int, c: int, t: float, frame_no: int, shine: float, glitching: bool) -> tuple[str, Style | None]:
+        cell = (r, c)
+        w = self.logo_w
+        if cell in self._cells:
+            settle = self._settle[cell]
+            if t < settle - 0.45:
+                return " ", None
+            base = self._gradient.at(c / w * 0.55 + r * 0.035 - t * 0.07)
+            if t < settle:  # still decoding: random glyph, bright
+                ch = SCRAMBLE[(frame_no + int(self._noise[cell] * 97)) % len(SCRAMBLE)]
+                return ch, _style(blend_rgb(base, WHITE, 0.55), bold=True)
+            if glitching and self._noise[cell] < 0.09:
+                return "▓", _style(blend_rgb(base, WHITE, 0.3), bold=True)
+            glow = max(0.0, 1 - abs((c + r * 2) - shine) / 3.5)
+            pulse = 0.06 * math.sin(t * 1.7 + c * 0.25)
+            color = blend_rgb(base, WHITE, min(1.0, max(0.0, glow * 0.8 + pulse)))
+            return "█", _style(color, bold=True)
+        if (r - 1, c - 1) in self._cells and t >= self._settle[(r - 1, c - 1)]:
+            shade = self._gradient.at(c / w * 0.55 - t * 0.07)
+            return "░", _style(blend_rgb(shade, BLACK, 0.72))
+        return " ", None
+
     def _frame(self) -> None:
         self._colors()
         t = time.monotonic() - self._logo_t0 if self.logo_motion else 99.0
@@ -141,29 +163,8 @@ class AnimatedLogo(Static):
         text = Text()
         for r in range(h + 1):  # +1 row for the shadow
             for c in range(w + 1):
-                cell = (r, c)
-                if cell in self._cells:
-                    settle = self._settle[cell]
-                    if t < settle - 0.45:
-                        text.append(" ")
-                        continue
-                    base = self._gradient.at(c / w * 0.55 + r * 0.035 - t * 0.07)
-                    if t < settle:  # still decoding: random glyph, bright
-                        ch = SCRAMBLE[(frame_no + int(self._noise[cell] * 97)) % len(SCRAMBLE)]
-                        text.append(ch, _style(blend_rgb(base, WHITE, 0.55), bold=True))
-                        continue
-                    if glitching and self._noise[cell] < 0.09:
-                        text.append("▓", _style(blend_rgb(base, WHITE, 0.3), bold=True))
-                        continue
-                    glow = max(0.0, 1 - abs((c + r * 2) - shine) / 3.5)
-                    pulse = 0.06 * math.sin(t * 1.7 + c * 0.25)  # gentle breathing
-                    color = blend_rgb(base, WHITE, min(1.0, max(0.0, glow * 0.8 + pulse)))
-                    text.append("█", _style(color, bold=True))
-                elif (r - 1, c - 1) in self._cells and t >= self._settle[(r - 1, c - 1)]:
-                    shade = self._gradient.at(c / w * 0.55 - t * 0.07)
-                    text.append("░", _style(blend_rgb(shade, BLACK, 0.72)))
-                else:
-                    text.append(" ")
+                ch, st = self._render_cell(r, c, t, frame_no, shine, glitching)
+                text.append(ch, st) if st is not None else text.append(ch)
             text.append("\n")
         # "c o d e" typed in after the logo settles
         sub = "c  o  d  e"

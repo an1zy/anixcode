@@ -1,18 +1,24 @@
-# ANIX Code
+<div align="center">
 
-![python](https://img.shields.io/badge/python-3.11%2B-blue) ![license](https://img.shields.io/badge/license-MIT-green) [![PyPI](https://img.shields.io/pypi/v/anixcode)](https://pypi.org/project/anixcode/) ![status](https://img.shields.io/badge/status-alpha-orange)
+# ● anixcode
+### *Терминальный ИИ-агент для кода с diff, чекпоинтами и MCP*
 
-🇬🇧 [English](README.md) · 🇷🇺 Русский
+[![CI](https://github.com/an1zy/anixcode/actions/workflows/tests.yml/badge.svg?style=for-the-badge)](https://github.com/an1zy/anixcode/actions/workflows/tests.yml)
+[![PyPI](https://img.shields.io/pypi/v/anixcode?style=for-the-badge&color=18181b)](https://pypi.org/project/anixcode/)
+[![Python](https://img.shields.io/badge/python-3.11%2B-18181b.svg?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-18181b.svg?style=for-the-badge)](LICENSE)
 
-> ⚠️ Ранняя версия. Основное работает, но баги возможны: пишите в Issues.
+[English](README.md) · **Русский**
 
-ИИ-агент для кода прямо в терминале. Вставляете API-ключ любого провайдера, пишете задачу,
-а агент сам читает проект, правит файлы и запускает команды. Каждое изменение показывается
-как diff, и без вашего разрешения ничего не меняется.
+<br/>
 
-<p align="center">
-  <img src="assets/demo.svg" alt="ANIX Code Демо" width="800">
-</p>
+<img src="assets/demo.svg" alt="anixcode демо" width="880" />
+
+</div>
+
+---
+
+Терминальный ИИ-агент для разработки. Вставляете API-ключ любого OpenAI-совместимого провайдера, формулируете задачу, а агент читает проект, правит файлы и запускает команды. Каждая правка показывается в виде diff и требует подтверждения, если не включён полный доступ.
 
 ```
 ◆ ANIX Code  ~/projects/my-app                                        BUILD

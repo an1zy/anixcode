@@ -223,17 +223,14 @@ class Agent:
         gave_up = False  # compaction could not shrink the history: don't retry every step
         for _step in range(self.settings.max_steps):
             limit = self.window * compaction.COMPACT_AT
-            if not gave_up and compaction.estimate_tokens(session.messages) > limit:
+            try:
+                gave_up, compact_events = await self._maybe_compact(session, limit, gave_up)
+            except LLMError as e:
                 yield Compacting()
-                try:
-                    result = await self.compact(session)
-                except LLMError as e:
-                    yield AgentError(str(e))
-                    return
-                if result:
-                    yield result
-                if result is None or result.after > limit:
-                    gave_up = True
+                yield AgentError(str(e))
+                return
+            for cev in compact_events:
+                yield cev
             messages = [system, *session.messages]
             completion: Completion | None = None
             text_so_far: list[str] = []
@@ -302,6 +299,17 @@ class Agent:
                     session.add({"role": "tool", "tool_call_id": call_id, "content": "Cancelled by the user."})
         yield AgentError(tr('Агент сделал {0} шагов и остановился. Напишите «продолжай».', self.settings.max_steps))
 
+    async def _maybe_compact(self, session: Session, limit: float, gave_up: bool) -> tuple[bool, list[AgentEvent]]:
+        if gave_up or compaction.estimate_tokens(session.messages) <= limit:
+            return gave_up, []
+        events: list[AgentEvent] = [Compacting()]
+        result = await self.compact(session)
+        if result:
+            events.append(result)
+        if result is None or result.after > limit:
+            gave_up = True
+        return gave_up, events
+
     async def _execute(self, call: ToolCall, session: Session) -> AsyncIterator[AgentEvent]:
         tool = self.tools.get(call.name)
         try:
@@ -320,6 +328,33 @@ class Agent:
         session.add({"role": "tool", "tool_call_id": call.id, "content": result.output})
         yield ToolFinished(call.id, call.name, result)
 
+    async def _check_permission(self, tool: Tool, call: ToolCall, args: dict[str, Any],
+                                risk: Any) -> ToolResult | None:
+        if self.mode == "plan":
+            return ToolResult("Not allowed in Plan mode. Describe the change instead; the user will switch "
+                              "to Build mode.", error=True)
+        policy = "allow" if self.settings.full_access else self.settings.permissions.get(tool.kind, "ask")
+        if policy == "deny":
+            return ToolResult("This action is disabled in the settings.", error=True)
+        key = tool.name if tool.kind == "mcp" else tool.kind  # MCP: approve one tool, not every server
+        if policy != "ask" or key in self._always:
+            return None
+        try:
+            preview = tool.preview(args, self.ctx)
+        except Exception:
+            preview = None
+        req = PermissionRequest(tool.name, tool.kind, tool.title(args), preview,
+                                danger=list(risk.danger) if risk else [],
+                                warnings=list(risk.warnings) if risk else [], call_id=call.id)
+        decision = await self.ask(req)
+        if decision == "deny":
+            if req.feedback:
+                return ToolResult(f"The user denied this action and said: {req.feedback}", error=True)
+            return ToolResult("The user denied this action. Ask what they want instead.", error=True)
+        if decision == "always":
+            self._always.add(key)
+        return None
+
     async def _run_tool(self, tool: Tool | None, call: ToolCall, args: dict[str, Any], bad_args: str,
                         risk: Any = None) -> ToolResult:
         if tool is None:
@@ -327,28 +362,9 @@ class Agent:
         if bad_args:
             return ToolResult(f"Invalid JSON arguments: {bad_args}", error=True)
         if tool.kind != "read":
-            if self.mode == "plan":
-                return ToolResult("Not allowed in Plan mode. Describe the change instead; the user will switch "
-                                  "to Build mode.", error=True)
-            policy = "allow" if self.settings.full_access else self.settings.permissions.get(tool.kind, "ask")
-            if policy == "deny":
-                return ToolResult("This action is disabled in the settings.", error=True)
-            key = tool.name if tool.kind == "mcp" else tool.kind  # MCP: approve one tool, not every server
-            if policy == "ask" and key not in self._always:
-                try:
-                    preview = tool.preview(args, self.ctx)
-                except Exception:
-                    preview = None
-                req = PermissionRequest(tool.name, tool.kind, tool.title(args), preview,
-                                        danger=list(risk.danger) if risk else [],
-                                        warnings=list(risk.warnings) if risk else [], call_id=call.id)
-                decision = await self.ask(req)
-                if decision == "deny":
-                    if req.feedback:
-                        return ToolResult(f"The user denied this action and said: {req.feedback}", error=True)
-                    return ToolResult("The user denied this action. Ask what they want instead.", error=True)
-                if decision == "always":
-                    self._always.add(key)
+            denied = await self._check_permission(tool, call, args, risk)
+            if denied is not None:
+                return denied
         try:
             return await tool.run(args, self.ctx)
         except ToolError as e:

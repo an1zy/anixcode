@@ -70,6 +70,24 @@ def find_mentions(text: str) -> list[str]:
     return [m.group(1).replace("\\ ", " ").rstrip(".,;:!?)") for m in MENTION.finditer(text)]
 
 
+def _format_file_mention(p: Path, rel: str, ctx: ToolContext) -> str | None:
+    if is_binary(p) or p.stat().st_size > 5 * 1024 * 1024:
+        return None
+    lines = read_text(p).splitlines()
+    body_lines, size, cut = [], 0, False
+    for i, line in enumerate(lines[:MAX_FILE_LINES], 1):
+        size += len(line) + 8
+        if size > MAX_FILE_CHARS:
+            cut = True
+            break
+        body_lines.append(f"{i}\t{line}")
+    cut = cut or len(lines) > MAX_FILE_LINES
+    note = f"\n(first {len(body_lines)} of {len(lines)} lines; read the rest with the read tool)" if cut else ""
+    if not cut:
+        ctx.mark_read(p)
+    return f'<file path="{rel}">\n' + "\n".join(body_lines) + f"{note}\n</file>"
+
+
 def expand_mentions(text: str, ctx: ToolContext) -> tuple[str, list[str]]:
     """Append the content of every @mentioned file (or a listing of every @folder) to the prompt.
 
@@ -91,21 +109,9 @@ def expand_mentions(text: str, ctx: ToolContext) -> tuple[str, list[str]]:
                                 if e not in IGNORE_DIRS)
             block = f'<folder path="{rel}">\n{listing}\n</folder>'
         else:
-            if is_binary(p) or p.stat().st_size > 5 * 1024 * 1024:
+            block = _format_file_mention(p, rel, ctx)
+            if block is None:
                 continue
-            lines = read_text(p).splitlines()
-            body_lines, size, cut = [], 0, False
-            for i, line in enumerate(lines[:MAX_FILE_LINES], 1):
-                size += len(line) + 8
-                if size > MAX_FILE_CHARS:
-                    cut = True
-                    break
-                body_lines.append(f"{i}\t{line}")
-            cut = cut or len(lines) > MAX_FILE_LINES
-            note = f"\n(first {len(body_lines)} of {len(lines)} lines; read the rest with the read tool)" if cut else ""
-            block = f'<file path="{rel}">\n' + "\n".join(body_lines) + f"{note}\n</file>"
-            if not cut:
-                ctx.mark_read(p)
         if total + len(block) > MAX_TOTAL_CHARS:
             break
         total += len(block)

@@ -110,11 +110,10 @@ class AnixApp(App):
         return AnimatedLogo(footer, animate=self.settings.animations, id="welcome")
 
     def on_mount(self) -> None:
+        import contextlib
         for theme in make_themes():
-            try:
+            with contextlib.suppress(Exception):
                 self.register_theme(theme)
-            except Exception:
-                pass
         self._apply_theme(self.settings.theme)
         self.set_interval(1 / 10, self._pulse_brand)
         self._build_agent()
@@ -132,11 +131,10 @@ class AnixApp(App):
             self.call_after_refresh(self.action_projects)
 
     def _apply_theme(self, name: str) -> None:
-        try:
+        import contextlib
+        with contextlib.suppress(Exception):
             if name in getattr(self, "available_themes", {}):
                 self.theme = name
-        except Exception:
-            pass
 
     # -- agent wiring ----------------------------------------------------------------
     def _build_agent(self) -> None:
@@ -659,7 +657,12 @@ class AnixApp(App):
             out = Text(tr("🩺 Проверка\n"), style="bold")
 
             def row(ok: bool | None, name: str, detail: str) -> None:
-                mark, style = ("✓", "green") if ok else ("✗", "red") if ok is False else ("–", "yellow")
+                if ok is None:
+                    mark, style = ("–", "yellow")
+                elif ok:
+                    mark, style = ("✓", "green")
+                else:
+                    mark, style = ("✗", "red")
                 out.append(f"  {mark} ", style=style)
                 out.append(f"{name:<12}", style="bold")
                 out.append(detail + "\n", style="dim")

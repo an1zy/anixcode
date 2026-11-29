@@ -1,18 +1,24 @@
-# ANIX Code
+<div align="center">
 
-![python](https://img.shields.io/badge/python-3.11%2B-blue) ![license](https://img.shields.io/badge/license-MIT-green) [![PyPI](https://img.shields.io/pypi/v/anixcode)](https://pypi.org/project/anixcode/) ![status](https://img.shields.io/badge/status-alpha-orange)
+# ● anixcode
+### *Terminal AI Coding Agent with Diffs, Checkpoints & MCP Support*
 
-🇬🇧 English · 🇷🇺 [Русский](README.ru.md)
+[![CI](https://github.com/an1zy/anixcode/actions/workflows/tests.yml/badge.svg?style=for-the-badge)](https://github.com/an1zy/anixcode/actions/workflows/tests.yml)
+[![PyPI](https://img.shields.io/pypi/v/anixcode?style=for-the-badge&color=18181b)](https://pypi.org/project/anixcode/)
+[![Python](https://img.shields.io/badge/python-3.11%2B-18181b.svg?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-18181b.svg?style=for-the-badge)](LICENSE)
 
-> ⚠️ Early version. The main things work, but bugs are possible: please report them in Issues.
+**English** · [Русский](README.ru.md)
 
-An AI coding agent for your terminal. Paste an API key from any provider, describe a task, and the agent
-reads the project, edits files and runs commands by itself. Every change is shown as a diff, and nothing
-is changed without your approval (unless you turn on full access).
+<br/>
 
-<p align="center">
-  <img src="assets/demo.svg" alt="ANIX Code Demo" width="800">
-</p>
+<img src="assets/demo.svg" alt="anixcode demo" width="880" />
+
+</div>
+
+---
+
+Terminal AI coding agent. Paste an API key from any OpenAI-compatible provider, describe a task, and the agent reads the project, edits files, and runs commands. Every change is shown as a diff, and edits or commands require approval unless full access is enabled.
 
 ```
 ◆ ANIX Code  ~/projects/my-app                                        BUILD
