@@ -14,6 +14,7 @@ import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
+from .images import content_image_count, content_text
 from .tools.base import read_text
 
 NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
@@ -92,6 +93,8 @@ ACTIONS: tuple[Command, ...] = (
     Command("doctor", tr("проверить git, ripgrep, подключение к модели"), action="doctor"),
     Command("mcp", tr("MCP-серверы: список, добавить, удалить, вкл/выкл"), action="mcp",
             args_hint=tr("[add|remove|on|off|tools|reload]")),
+    Command("image", tr("прикрепить фото (файл или из буфера)"), action="image", args_hint=tr("[путь|clear]")),
+    Command("img", tr("прикрепить фото (то же, что /image)"), action="image", args_hint=tr("[путь|clear]")),
     Command("exit", tr("выход"), action="exit"),
     Command("quit", tr("выход"), action="exit"),
 )
@@ -207,7 +210,11 @@ def session_markdown(title: str, model: str, messages: list[dict]) -> str:
     for m in messages:
         role, content = m.get("role"), m.get("content") or ""
         if role == "user":
-            text = str(content).split("\n\nAttached by the user:")[0]
+            text = content_text(content).split("\n\nAttached by the user:")[0]
+            n_imgs = content_image_count(content)
+            if n_imgs:
+                badge = tr("🖼 *[изображений: {0}]*", n_imgs)
+                text = f"{text}\n\n{badge}".strip()
             lines += [tr("## 🧑 Вы"), "", text, ""]
         elif role == "assistant":
             if content:

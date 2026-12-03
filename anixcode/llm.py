@@ -164,6 +164,11 @@ def friendly_error(status: int, body: str, base_url: str) -> str:
     except ValueError:
         pass
     detail = detail[:300]
+    low = detail.lower()
+    if status == 400 and any(k in low for k in ("image_url", "vision", "multimodal", "does not support image",
+                                                 "image input", "unknown variant `image_url`")):
+        head = tr("Запрос отклонён (400). Похоже, выбранная модель не поддерживает изображения (vision).")
+        return f"{head}\n{detail}" if detail else head
     hints = {
         400: tr("Запрос отклонён (400). Возможно, модель не поддерживает инструменты."),
         401: tr("API-ключ не подходит (401). Поменяйте его: /connect"),

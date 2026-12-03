@@ -14,7 +14,8 @@ from . import compaction
 from .airpc import AirpcReporter
 from .checkpoints import Checkpoints
 from .danger import check_command
-from .mentions import expand_mentions
+from .images import MAX_IMAGES_PER_MESSAGE, ImageAttachment, build_user_content
+from .mentions import expand_image_mentions, expand_mentions
 from .llm import Completion, LLMError, ReasoningDelta, Retrying, TextDelta, ToolCall, is_context_overflow
 from .prompts import system_prompt
 from .settings import Settings
@@ -57,6 +58,7 @@ class ToolStarted:
 @dataclass
 class Attached:
     paths: list[str]
+    images: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -202,11 +204,23 @@ class Agent:
     def tool_schemas(self) -> list[dict[str, Any]]:
         return [t.schema() for t in self.tools.values() if self.mode == "build" or t.kind == "read"]
 
-    async def run(self, session: Session, user_text: str) -> AsyncIterator[AgentEvent]:
-        content, attached = expand_mentions(user_text, self.ctx)
-        session.add({"role": "user", "content": content})
-        if attached:
-            yield Attached(attached)
+    async def run(self, session: Session, user_text: str,
+                  images: list[ImageAttachment] | None = None) -> AsyncIterator[AgentEvent]:
+        content_str, attached = expand_mentions(user_text, self.ctx)
+        mentioned_imgs, mentioned_img_names = expand_image_mentions(user_text, self.ctx)
+        all_images: list[ImageAttachment] = []
+        seen_paths: set[str] = set()
+        for img in (*(images or ()), *mentioned_imgs):
+            if img.path and img.path in seen_paths:
+                continue
+            if img.path:
+                seen_paths.add(img.path)
+            all_images.append(img)
+            if len(all_images) >= MAX_IMAGES_PER_MESSAGE:
+                break
+        session.add({"role": "user", "content": build_user_content(content_str, all_images)})
+        if attached or mentioned_img_names:
+            yield Attached(attached, mentioned_img_names)
         cps = self.checkpoints(session)
         turn = cps.new_turn()
         self.ctx.before_write = lambda p: cps.snapshot(turn, p)

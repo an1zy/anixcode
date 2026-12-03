@@ -7,6 +7,7 @@ from pathlib import Path
 
 import time
 
+from .images import MAX_IMAGES_PER_MESSAGE, ImageAttachment, ImageError, is_image_path, load_image
 from .tools.base import IGNORE_DIRS, ToolContext, ToolError, is_binary, read_text, skip_dir
 
 MENTION = re.compile(r"(?<![\w@])@((?:[^\s@\"']|\\ )+)")
@@ -120,3 +121,30 @@ def expand_mentions(text: str, ctx: ToolContext) -> tuple[str, list[str]]:
     if not blocks:
         return text, []
     return text + "\n\nAttached by the user:\n" + "\n\n".join(blocks), attached
+
+
+def expand_image_mentions(text: str, ctx: ToolContext) -> tuple[list[ImageAttachment], list[str]]:
+    """Load @mentioned image files (inside the project, or explicit existing external image paths)."""
+    images: list[ImageAttachment] = []
+    labels: list[str] = []
+    for raw in dict.fromkeys(find_mentions(text)):
+        if len(images) >= MAX_IMAGES_PER_MESSAGE:
+            break
+        p: Path | None = None
+        try:
+            cand = ctx.resolve(raw, must_exist=True)
+            if cand.is_file() and is_image_path(cand):
+                p = cand
+        except ToolError:
+            cand = Path(raw).expanduser()
+            if cand.is_absolute() and cand.is_file() and is_image_path(cand):
+                p = cand.resolve()
+        if p is None:
+            continue
+        try:
+            img = load_image(p)
+        except ImageError:
+            continue
+        images.append(img)
+        labels.append(ctx.rel(p) if ctx.root.resolve() in p.parents else p.name)
+    return images, labels

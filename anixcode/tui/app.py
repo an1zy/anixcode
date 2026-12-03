@@ -20,6 +20,10 @@ from ..agent import (
     Agent, AgentError, Attached, Compacted, Compacting, PermissionRequest, StepFinished, ToolFinished, ToolStarted,
 )
 from ..danger import check_command
+from ..images import (
+    MAX_IMAGES_PER_MESSAGE, ImageAttachment, ImageError, content_image_count, content_text, extract_pasted_image_paths,
+    load_image, read_clipboard_images,
+)
 from ..mcp import McpError, McpManager, parse_add, status_rows
 from ..mentions import index_files, rank_paths
 from ..tools import ToolContext, default_tools
@@ -31,8 +35,8 @@ from ..tools import ToolResult
 from .anim import THEME_LABELS, ActivityIndicator, AnimatedLogo, Gradient, make_themes, palette
 from .screens import HelpScreen, ProjectScreen, SessionsScreen, SetupScreen, ThemeScreen
 from .widgets import (
-    AssistantMessage, Chip, ErrorMessage, MentionList, Notice, PermissionBar, PromptInput, ReasoningBlock, ToolCard,
-    UserMessage,
+    AssistantMessage, AttachmentBar, Chip, ErrorMessage, MentionList, Notice, PermissionBar, PromptInput,
+    ReasoningBlock, ToolCard, UserMessage,
 )
 
 def _tokens(n: int) -> str:
@@ -60,6 +64,7 @@ class AnixApp(App):
         Binding("ctrl+n", "new_session", tr("Новая"), show=False),
         Binding("ctrl+s", "sessions", tr("Сессии"), show=False),
         Binding("ctrl+t", "cycle_theme", tr("Тема"), show=False),
+        Binding("alt+v", "paste_image", tr("Вставить фото"), priority=True, show=False),
         Binding("f1", "help", tr("Помощь"), show=False),
         Binding("ctrl+q", "quit", tr("Выход"), priority=True, show=False),
     ]
@@ -84,6 +89,7 @@ class AnixApp(App):
         self._llm_client: LLMClient | None = None
         self._agent_busy = False
         self._agent_mode = "build"
+        self._pending_images: list[ImageAttachment] = []
 
     # -- layout --------------------------------------------------------------------
     def compose(self) -> ComposeResult:
@@ -95,6 +101,7 @@ class AnixApp(App):
         with Vertical(id="composer"):
             yield ActivityIndicator(id="activity")
             yield PermissionBar(self._resolve_permission, id="permission")
+            yield AttachmentBar(self._remove_image, id="attachments")
             yield MentionList(id="mentions")
             yield PromptInput(id="prompt")
         with Horizontal(id="statusbar"):
@@ -121,6 +128,7 @@ class AnixApp(App):
         self._refresh_bars()
         prompt = self.query_one(PromptInput)
         prompt.mention_list = self.query_one(MentionList)
+        prompt.has_attachments = lambda: bool(self._pending_images)
         prompt.focus()
         self.call_after_refresh(self._warn_if_unsuitable)
         if not self._pick_project:
@@ -328,6 +336,99 @@ class AnixApp(App):
         prompt.accept_suggestion(ml.mention_items[event.option_index])
         prompt.focus()
 
+    @on(PromptInput.ImagesPasted)
+    def _images_pasted(self, event: PromptInput.ImagesPasted) -> None:
+        self._attach_image_paths(event.paths)
+
+    @on(PromptInput.ClipboardPasteRequested)
+    def _clipboard_paste_requested(self) -> None:
+        self.action_paste_image(silent_if_empty=True)
+
+    def _sync_attachments(self) -> None:
+        imgs = list(self._pending_images)
+
+        async def go() -> None:
+            await self.query_one(AttachmentBar).set_images(imgs)
+
+        self.run_worker(go(), group="attachments", exclusive=True)
+
+    def _remove_image(self, index: int) -> None:
+        if 0 <= index < len(self._pending_images):
+            self._pending_images.pop(index)
+            self._sync_attachments()
+
+    def _add_images(self, images: list[ImageAttachment]) -> int:
+        added = 0
+        seen = {img.path for img in self._pending_images if img.path}
+        for img in images:
+            if len(self._pending_images) >= MAX_IMAGES_PER_MESSAGE:
+                self._notify_plain(tr("Максимум изображений в одном сообщении: {0}", MAX_IMAGES_PER_MESSAGE),
+                                   severity="warning")
+                break
+            if img.path and img.path in seen:
+                continue
+            if img.path:
+                seen.add(img.path)
+            self._pending_images.append(img)
+            added += 1
+        if added:
+            self._sync_attachments()
+        return added
+
+    def _attach_image_paths(self, paths: list[Path]) -> None:
+        loaded: list[ImageAttachment] = []
+        for p in paths:
+            try:
+                loaded.append(load_image(p))
+            except ImageError as e:
+                self._notify_plain(str(e), severity="warning", timeout=6)
+        if loaded:
+            added = self._add_images(loaded)
+            if added:
+                names = ", ".join(img.name for img in loaded[:added])
+                self._notify_plain(tr("🖼 Прикреплено: {0}", names), timeout=3)
+
+    def action_paste_image(self, silent_if_empty: bool = False) -> None:
+        if isinstance(self.screen, ModalScreen):
+            return
+
+        async def go() -> None:
+            try:
+                imgs = await asyncio.to_thread(read_clipboard_images)
+            except ImageError as e:
+                self._notify_plain(str(e), severity="warning", timeout=6)
+                return
+            if not imgs:
+                if not silent_if_empty:
+                    self._notify_plain(tr("В буфере обмена нет изображения. Скопируйте скриншот или перетащите файл в окно."),
+                                       severity="warning", timeout=4)
+                return
+            added = self._add_images(imgs)
+            if added:
+                names = ", ".join(img.name for img in imgs[:added])
+                self._notify_plain(tr("🖼 Вставлено из буфера: {0}", names), timeout=3)
+
+        self.run_worker(go(), group="clipboard", exclusive=True)
+
+    def action_image(self, args: str = "") -> None:
+        arg = args.strip()
+        if not arg:
+            self.action_paste_image()
+            return
+        if arg.lower() in ("clear", "rm", "reset"):
+            self._pending_images.clear()
+            self._sync_attachments()
+            self._notify_plain(tr("🖼 Вложения очищены"), timeout=2)
+            return
+        if paths := extract_pasted_image_paths(arg):
+            self._attach_image_paths(paths)
+            return
+        raw = arg.strip("\"'")
+        p = Path(raw).expanduser()
+        if not p.is_absolute():
+            p = self.project_root / p
+        self._attach_image_paths([p])
+
     @on(PromptInput.Submitted)
     def _submitted(self, event: PromptInput.Submitted) -> None:
         self.query_one(MentionList).hide()
@@ -347,7 +448,11 @@ class AnixApp(App):
         if not self.agent:
             self.action_connect()
             return
-        self.run_agent(text)
+        images = list(self._pending_images)
+        if images:
+            self._pending_images.clear()
+            self._sync_attachments()
+        self.run_agent(text, images=images or None)
 
     def _command(self, text: str) -> None:
         name, args = commands.parse(text)
@@ -362,16 +467,24 @@ class AnixApp(App):
             if self._agent_busy:
                 self.notify(tr("Агент ещё работает. Esc — остановить."), severity="warning")
                 return
-            if cmd.takes_args and not args and "$ARGUMENTS" in cmd.template and cmd.args_hint.startswith("<"):
+            if (cmd.takes_args and not args and not self._pending_images
+                    and "$ARGUMENTS" in cmd.template and cmd.args_hint.startswith("<")):
                 self.notify(f"/{name} {cmd.args_hint}", severity="warning")
                 return
             if self.agent.mode == "plan" and name in ("init", "commit", "test", "fix"):
                 self.action_toggle_mode()  # these need Build mode
+            images = list(self._pending_images)
+            if images:
+                self._pending_images.clear()
+                self._sync_attachments()
             display = f"/{name}" + (f" {args}" if args else "") + f" · {cmd.description}"
-            self.run_agent(commands.render(cmd.template, args), display=display)
+            self.run_agent(commands.render(cmd.template, args), display=display, images=images or None)
             return
-        if cmd.action == "mcp":  # the only action that takes arguments
+        if cmd.action == "mcp":
             self.action_mcp(args)
+            return
+        if cmd.action == "image":
+            self.action_image(args)
             return
         actions = {
             "help": self.action_help, "new": self.action_new_session, "sessions": self.action_sessions,
@@ -419,12 +532,13 @@ class AnixApp(App):
 
     # -- the agent run -------------------------------------------------------------
     @work(exclusive=True, group="agent")
-    async def run_agent(self, text: str, display: str | None = None) -> None:
+    async def run_agent(self, text: str, display: str | None = None,
+                        images: list[ImageAttachment] | None = None) -> None:
         assert self.agent is not None
         chat = self.query_one("#chat", VerticalScroll)
         for w in chat.query("#welcome"):
             await w.remove()
-        await chat.mount(UserMessage(display or text))
+        await chat.mount(UserMessage(display or text, images=[img.name for img in (images or ())]))
         self._agent_busy = True
         self._refresh_bars()
         self._scroll()
@@ -436,9 +550,10 @@ class AnixApp(App):
         indicator.motion = self.settings.animations
         indicator.start()
         try:
-            async for ev in self.agent.run(self.session, text):
+            async for ev in self.agent.run(self.session, text, images=images):
                 if isinstance(ev, Attached):
-                    await chat.mount(Notice(tr("📎 Прикреплено: ") + ", ".join(ev.paths)))
+                    items = [*ev.paths, *(f"🖼 {name}" for name in ev.images)]
+                    await chat.mount(Notice(tr("📎 Прикреплено: ") + ", ".join(items)))
                 if isinstance(ev, (ReasoningDelta, TextDelta)):
                     indicator.chars += len(ev.text)
                 if isinstance(ev, ReasoningDelta):
@@ -870,6 +985,8 @@ class AnixApp(App):
     async def _reset_chat(self) -> None:
         chat = self.query_one("#chat", VerticalScroll)
         await chat.remove_children()
+        self._pending_images.clear()
+        await self.query_one(AttachmentBar).set_images([])
         if self.agent:
             self.agent.ctx.read_files.clear()
             self.agent._always.clear()
@@ -911,7 +1028,11 @@ class AnixApp(App):
         for m in loaded.messages:
             role = m.get("role")
             if role == "user":
-                await chat.mount(UserMessage(str(m.get("content", "")).split("\n\nAttached by the user:")[0]))
+                raw = m.get("content", "")
+                text = content_text(raw).split("\n\nAttached by the user:")[0]
+                n_imgs = content_image_count(raw)
+                img_labels = [tr("изображений: {0}", n_imgs)] if n_imgs else None
+                await chat.mount(UserMessage(text, images=img_labels))
             elif role == "assistant":
                 if m.get("content"):
                     await chat.mount(AssistantMessage(str(m["content"])))

@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 from .i18n import tr
+from .images import IMAGE_TOKEN_ESTIMATE, content_image_count, content_text
 
 import json
 from typing import Any
@@ -18,6 +19,7 @@ CONTEXT_HINTS: tuple[tuple[str, int], ...] = (
 DEFAULT_WINDOW = 64_000
 COMPACT_AT = 0.8  # compact when the history reaches 80% of the window
 PRUNED = "[old tool output removed to save context; run the tool again if you need it]"
+PRUNED_IMAGE = "[old image removed to save context]"
 SUMMARY_PREFIX = "[Summary of the earlier conversation]"
 
 SUMMARIZE_PROMPT = """You compress a coding session so the agent can continue it with less context.
@@ -36,18 +38,44 @@ def context_window(model: str, override: int = 0) -> int:
     return next((size for key, size in CONTEXT_HINTS if key in low), DEFAULT_WINDOW)
 
 
+def _message_chars(m: dict[str, Any]) -> int:
+    content = m.get("content")
+    if isinstance(content, list):
+        chars = 0
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "image_url":
+                chars += IMAGE_TOKEN_ESTIMATE * 3
+            else:
+                chars += len(json.dumps(part, ensure_ascii=False))
+        rest = {k: v for k, v in m.items() if k != "content"}
+        return chars + len(json.dumps(rest, ensure_ascii=False))
+    return len(json.dumps(m, ensure_ascii=False))
+
+
 def estimate_tokens(messages: list[dict[str, Any]]) -> int:
     """~3 characters per token: deliberately pessimistic (code and Cyrillic tokenize worse than English)."""
-    return sum(len(json.dumps(m, ensure_ascii=False)) for m in messages) // 3
+    return sum(_message_chars(m) for m in messages) // 3
 
 
 def _user_turn_starts(messages: list[dict[str, Any]]) -> list[int]:
     return [i for i, m in enumerate(messages)
-            if m.get("role") == "user" and not str(m.get("content", "")).startswith(SUMMARY_PREFIX)]
+            if m.get("role") == "user" and not content_text(m.get("content")).startswith(SUMMARY_PREFIX)]
+
+
+def _prune_images(content: list[Any]) -> tuple[list[Any], int]:
+    new_parts: list[Any] = []
+    saved = 0
+    for part in content:
+        if isinstance(part, dict) and part.get("type") == "image_url":
+            saved += IMAGE_TOKEN_ESTIMATE * 3 - len(PRUNED_IMAGE)
+            new_parts.append({"type": "text", "text": PRUNED_IMAGE})
+        else:
+            new_parts.append(part)
+    return new_parts, saved
 
 
 def prune(messages: list[dict[str, Any]], keep_turns: int = 2, min_chars: int = 1500) -> int:
-    """Shrink big tool outputs older than the last ``keep_turns`` turns. Returns characters saved."""
+    """Shrink big tool outputs and drop old images older than the last ``keep_turns`` turns. Returns characters saved."""
     starts = _user_turn_starts(messages)
     limit = starts[-keep_turns] if len(starts) >= keep_turns else 0
     saved = 0
@@ -56,6 +84,11 @@ def prune(messages: list[dict[str, Any]], keep_turns: int = 2, min_chars: int = 
         if m.get("role") == "tool" and isinstance(content, str) and len(content) > min_chars:
             saved += len(content) - len(PRUNED)
             m["content"] = PRUNED
+        elif m.get("role") == "user" and isinstance(content, list):
+            new_parts, img_saved = _prune_images(content)
+            if img_saved:
+                saved += img_saved
+                m["content"] = new_parts
     return saved
 
 
@@ -70,12 +103,17 @@ def split_point(messages: list[dict[str, Any]], keep_turns: int = 2) -> int:
 def transcript(messages: list[dict[str, Any]], max_chars: int) -> str:
     lines: list[str] = []
     for m in messages:
-        role, content = m.get("role"), m.get("content") or ""
+        role, raw = m.get("role"), m.get("content")
         if role == "tool":
-            lines.append(f"[tool result] {str(content)[:600]}")
+            lines.append(f"[tool result] {str(raw or '')[:600]}")
             continue
-        if content:
-            lines.append(f"[{role}] {content}")
+        text = content_text(raw)
+        n_imgs = content_image_count(raw)
+        if n_imgs:
+            tag = f"[{n_imgs} image(s) attached]"
+            text = f"{text} {tag}".strip()
+        if text:
+            lines.append(f"[{role}] {text}")
         for call in m.get("tool_calls") or []:
             fn = call.get("function", {})
             lines.append(f"[{role} calls {fn.get('name')}] {str(fn.get('arguments', ''))[:400]}")

@@ -3,6 +3,8 @@ from __future__ import annotations
 from ..i18n import tr
 
 import re
+from collections.abc import Callable
+from pathlib import Path
 
 from rich.console import Group
 from rich.syntax import Syntax
@@ -12,6 +14,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.widgets import Markdown, OptionList, Static, TextArea
 
+from ..images import ImageAttachment, extract_pasted_image_paths, is_image_path
 from ..mentions import MENTION
 from ..tools import ToolResult
 
@@ -68,6 +71,34 @@ class PermissionBar(Horizontal):
         self.display = False
 
 
+class AttachmentBar(Horizontal):
+    """Pending image attachments shown above the prompt. Click a chip to remove it."""
+
+    def __init__(self, on_remove: Callable[[int], None], **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._on_remove = on_remove
+
+    async def set_images(self, images: list[ImageAttachment]) -> None:
+        await self.remove_children()
+        if not images:
+            self.display = False
+            return
+        chips = [
+            Chip(f" 🖼 {img.label()} × ", lambda idx=i: self._on_remove(idx), classes="chip img")
+            for i, img in enumerate(images)
+        ]
+        await self.mount(*chips)
+        self.display = True
+
+
+def _mention_icon(item: str) -> str:
+    if item.endswith("/"):
+        return "📁 "
+    if is_image_path(item):
+        return "🖼 "
+    return "📄 "
+
+
 class MentionList(OptionList):
     """@file suggestions under the cursor. Never takes focus: the prompt keeps typing."""
 
@@ -82,7 +113,7 @@ class MentionList(OptionList):
         self.mention_items = items
         self.takes_args = takes_args or {}
         self.clear_options()
-        self.add_options(labels or [Text(("📁 " if i.endswith("/") else "📄 ") + i) for i in items])
+        self.add_options(labels or [Text(_mention_icon(i) + i) for i in items])
         self.highlighted = 0
         self.display = True
 
@@ -103,12 +134,21 @@ class PromptInput(TextArea):
             super().__init__()
             self.text = text
 
+    class ImagesPasted(Message):
+        def __init__(self, paths: list[Path]) -> None:
+            super().__init__()
+            self.paths = paths
+
+    class ClipboardPasteRequested(Message):
+        pass
+
     def __init__(self, **kwargs) -> None:
         super().__init__(soft_wrap=True, show_line_numbers=False, tab_behavior="focus", **kwargs)
         self._prompt_history: list[str] = []
         self._prompt_pos = 0
         self.mention_list: MentionList | None = None
         self.permission_handler = None  # set while the agent waits for approval
+        self.has_attachments: Callable[[], bool] | None = None
 
     def suggestion_query(self) -> tuple[str, str] | None:
         """('command', 'rev') while typing '/rev' at the start, ('mention', 'src/a') after '@', else None."""
@@ -177,9 +217,11 @@ class PromptInput(TextArea):
             event.stop()
             event.prevent_default()
             text = self.text.strip()
-            if text:
-                self._prompt_history.append(text)
-                self._prompt_pos = len(self._prompt_history)
+            has_imgs = bool(self.has_attachments and self.has_attachments())
+            if text or has_imgs:
+                if text:
+                    self._prompt_history.append(text)
+                    self._prompt_pos = len(self._prompt_history)
                 self.post_message(self.Submitted(text))
                 self.clear()
             return
@@ -198,12 +240,43 @@ class PromptInput(TextArea):
             return
         await super()._on_key(event)
 
+    async def _on_paste(self, event: events.Paste) -> None:
+        if self.read_only:
+            return
+        if not event.text:
+            event.stop()
+            event.prevent_default()
+            self.post_message(self.ClipboardPasteRequested())
+            return
+        if paths := extract_pasted_image_paths(event.text):
+            event.stop()
+            event.prevent_default()
+            self.post_message(self.ImagesPasted(paths))
+            return
+        await super()._on_paste(event)
+
+    def action_paste(self) -> None:
+        if self.read_only:
+            return
+        clipboard = self.app.clipboard
+        if clipboard:
+            if paths := extract_pasted_image_paths(clipboard):
+                self.post_message(self.ImagesPasted(paths))
+                return
+            super().action_paste()
+            return
+        self.post_message(self.ClipboardPasteRequested())
+
 
 class UserMessage(Static):
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, images: list[str] | None = None) -> None:
         rich = Text(text)
         for m in MENTION.finditer(text):
             rich.stylize("bold underline", m.start(), m.end())
+        if images:
+            if text:
+                rich.append("\n")
+            rich.append("🖼 " + ", ".join(images), style="dim")
         super().__init__(rich)
 
 

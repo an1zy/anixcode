@@ -11,6 +11,7 @@ from pathlib import Path
 from . import __version__, providers
 from .agent import Agent, AgentError, Compacted, PermissionRequest, ToolFinished, ToolStarted
 from .airpc import AirpcReporter
+from .images import ImageAttachment, ImageError, load_image
 from .llm import LLMClient, LLMError, ReasoningDelta, Retrying, TextDelta
 from .mcp import McpManager
 from .settings import Credentials, config_dir, load_auth, load_settings, save_auth, save_settings
@@ -102,6 +103,16 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(tr("Сначала подключите модель: anixcode connect"), file=sys.stderr)
         return 2
     root = Path(args.folder or ".").resolve()
+    images: list[ImageAttachment] = []
+    for raw_img in getattr(args, "image", None) or []:
+        p = Path(raw_img).expanduser()
+        if not p.is_absolute():
+            p = root / p
+        try:
+            images.append(load_image(p))
+        except ImageError as e:
+            print(f"✗ {e}", file=sys.stderr)
+            return 2
     prompt = args.prompt
     if prompt.startswith("/"):  # ready-made and own prompt commands work here too: anixcode run "/review"
         from . import commands
@@ -139,7 +150,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         agent.mode = "plan" if args.plan else "build"
         code = 0
         try:
-            async for ev in agent.run(session, prompt):
+            async for ev in agent.run(session, prompt, images=images or None):
                 if isinstance(ev, TextDelta):
                     print(ev.text, end="", flush=True)
                 elif isinstance(ev, ReasoningDelta) and args.verbose:
@@ -182,6 +193,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--plan", action="store_true", help=tr("только читать и планировать"))
         p.add_argument("-y", "--yes", action="store_true", help=tr("разрешать все действия без вопросов"))
         p.add_argument("-v", "--verbose", action="store_true", help=tr("показывать размышления модели"))
+        p.add_argument("-i", "--image", action="append", default=[], help=tr("прикрепить изображение (можно несколько)"))
         p.set_defaults(func=cmd_run)
         sub.add_parser("connect", help=tr("подключить модель и API-ключ")).set_defaults(func=cmd_connect)
         sub.add_parser("models", help=tr("список моделей провайдера")).set_defaults(func=cmd_models)

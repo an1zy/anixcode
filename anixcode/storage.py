@@ -1,6 +1,7 @@
 """Sessions and their messages in SQLite."""
 from __future__ import annotations
 from .i18n import tr
+from .images import content_image_count, content_text
 
 import json
 import sqlite3
@@ -28,7 +29,10 @@ class Session:
     def add(self, message: dict[str, Any]) -> None:
         self.messages.append(message)
         if self.title == tr("Новая сессия") and message.get("role") == "user":
-            text = " ".join(str(message.get("content", "")).split())
+            raw = message.get("content", "")
+            text = " ".join(content_text(raw).split())
+            if not text and content_image_count(raw):
+                text = tr("🖼 Изображение")
             self.title = text[:60] + ("…" if len(text) > 60 else "")
         self.updated = time.time()
         if self.store:
