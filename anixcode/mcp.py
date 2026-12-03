@@ -172,6 +172,8 @@ class StdioConnection(Connection):
     async def start(self) -> None:
         exe = shutil.which(self.command) or self.command  # finds npx.cmd / uvx.exe on Windows
         env = {**os.environ, **{str(k): _expand(v) for k, v in self.env.items()}}
+        if sys.platform == "win32":
+            env.setdefault("PYTHONUTF8", "1")
         extra: dict[str, Any] = ({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32"
                                  else {"start_new_session": True})
         try:

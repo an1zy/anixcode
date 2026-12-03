@@ -4,6 +4,9 @@ import os
 import sys
 import time
 
+sys.stdin.reconfigure(encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8")
+
 TOOLS = [
     {"name": "echo", "description": "Echo the text back", "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
