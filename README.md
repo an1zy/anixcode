@@ -73,6 +73,7 @@ The interface language follows your system (Russian or English). Switch it with 
 | `Ctrl+O` | model and key |
 | `Ctrl+N` / `Ctrl+S` | new session / past sessions |
 | `Ctrl+T` | theme picker with preview: ANIX (peach), Noir (black & white), Tokyo Night, Catppuccin, Dracula, Nord… |
+| `Alt+V` | paste an image from clipboard (screenshot or copied file) |
 | `F1` | help |
 
 Click an action card to expand its diff or command output.
@@ -87,7 +88,8 @@ you turn it off.
 
 **@files.** Type `@` in a prompt to get suggestions of project files (↑↓, Enter or Tab). The whole file is
 sent with the prompt and the agent can edit it right away: `fix the bug in @src/api.py`.
-`@folder/` attaches a listing of the folder.
+`@folder/` attaches a listing of the folder. Images (`PNG`, `JPG`, `WEBP`, `GIF`) can be attached via `@image.png`,
+`Alt+V` / `Ctrl+V` from clipboard, drag & drop into the terminal, or `/image [path]`.
 
 **Project rules.** `/init`: the agent studies the project and writes `AGENTS.md` (what the project is,
 structure, build and test commands, code style). Add your own rules there, for example “tests use vitest,
@@ -126,6 +128,7 @@ The set follows Claude Code and OpenCode.
 | `/export` | save the session as Markdown |
 | `/doctor` | check git, ripgrep, connection to the model, AI-RPC |
 | `/mcp [add|remove|on|off|tools|reload]` | MCP servers: list, add, remove, turn on/off, show tools, restart |
+| `/image [path\|clear]`, `/img` | attach an image from clipboard or file, or clear attachments |
 | `/language` | interface language: Русский / English (after a restart) |
 
 **Quick input:**
@@ -151,6 +154,7 @@ Prompt commands also work without the interface: `anixcode run "/review"`.
 ```bash
 anixcode run "find where the discount is calculated and explain it" --plan
 anixcode run "fix the failing test" -y      # -y: allow everything without asking
+anixcode run -i screen.png "fix the layout" # attach one or more images
 anixcode connect                             # connect a model from the console
 anixcode models                              # list the provider's models
 ```
@@ -224,6 +228,7 @@ anixcode/
   compaction.py   history compression to fit the context
   danger.py       spotting dangerous commands
   mentions.py     @files: suggestions and attaching
+  images.py       image attachments: files, drag & drop, clipboard
   commands.py     /commands: built-in, ready-made prompts, own ones from .md
   i18n.py         Russian / English interface
   providers.py    provider list
