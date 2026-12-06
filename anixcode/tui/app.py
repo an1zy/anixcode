@@ -37,10 +37,10 @@ from ..settings import Credentials, Settings, config_dir, load_auth, load_projec
 from ..storage import Session, Store
 from ..tools import ToolContext, ToolResult, default_tools
 from .anim import THEME_LABELS, ActivityIndicator, AnimatedLogo, Gradient, make_themes, palette
-from .screens import HelpScreen, ProjectScreen, QuickMenuScreen, SessionsScreen, SetupScreen, ThemeScreen
+from .screens import HelpScreen, ProjectScreen, SessionsScreen, SetupScreen, ThemeScreen
 from .widgets import (
     AssistantMessage, AttachmentBar, BrowserPane, BtwCard, Chip, ErrorMessage, MentionList, Notice, PermissionBar,
-    PromptInput, QuickActionBar, ReasoningBlock, TodoBar, ToolCard, UserMessage,
+    PromptInput, ReasoningBlock, TodoBar, ToolCard, UserMessage,
 )
 
 def _tokens(n: int) -> str:
@@ -68,7 +68,6 @@ class AnixApp(App):
         Binding("ctrl+n", "new_session", tr("Новая"), show=False),
         Binding("ctrl+s", "sessions", tr("Сессии"), show=False),
         Binding("ctrl+t", "cycle_theme", tr("Тема"), show=False),
-        Binding("ctrl+k", "quick_menu", tr("Меню"), priority=True, show=False),
         Binding("ctrl+b", "toggle_browser", tr("Браузер"), show=False),
         Binding("alt+v", "paste_image", tr("Вставить фото"), priority=True, show=False),
         Binding("f1", "help", tr("Помощь"), show=False),
@@ -103,7 +102,6 @@ class AnixApp(App):
     def compose(self) -> ComposeResult:
         with Horizontal(id="header"):
             yield Brand(id="brand")
-            yield Chip(tr(" ≡ Меню "), self.action_quick_menu, id="menu-chip")
             yield Chip(tr(" Браузер "), self.action_toggle_browser, id="browser-chip")
             yield Chip("BUILD", self.action_toggle_mode, id="mode")
         with Horizontal(id="workspace"):
@@ -119,45 +117,17 @@ class AnixApp(App):
             yield PermissionBar(self._resolve_permission, id="permission")
             yield AttachmentBar(self._remove_image, id="attachments")
             yield MentionList(id="mentions")
-            yield QuickActionBar([
-                (tr("/ Команды"), lambda: self._prefill("/")),
-                (tr("@ Файл"), lambda: self._prefill("@")),
-                (tr("+ Фото"), self.action_paste_image),
-                ("/goal", lambda: self._prefill("/goal ")),
-                ("/btw", lambda: self._prefill("/btw ")),
-                (tr("↶ Откат"), self.action_undo),
-                (tr("? Помощь"), self.action_help),
-            ], id="quick-bar")
             yield PromptInput(id="prompt")
         with Horizontal(id="statusbar"):
             yield Chip("", self.action_connect, id="status-model")
             yield Static(id="status-usage")
             yield Chip("", self.action_toggle_access, id="status-access")
 
-    def _prefill(self, text: str) -> None:
-        """Put a starter prefix into the prompt box and focus it (for 1-click beginner buttons)."""
-        prompt = self.query_one(PromptInput)
-        if text == "@" and prompt.text and not prompt.text.endswith(" "):
-            prompt.insert(" @")
-        elif text == "@":
-            prompt.insert("@")
-        else:
-            prompt.text = text
-            prompt.move_cursor(prompt.document.end)
-        prompt.focus()
-        self._update_mentions()
-
-    def _run_starter_command(self, cmd: str) -> None:
-        if self._agent_busy:
-            self.notify(tr("Агент ещё работает. Esc — остановить."), severity="warning")
-            return
-        self._command(cmd)
-
     def _welcome(self) -> Static:
         footer = Text()
         footer.append(f"v{__version__}\n\n", style="dim")
         footer.append(tr("Опишите задачу: агент сам прочитает код, внесёт правки и запустит команды.\n"), style="dim")
-        footer.append(tr("Ctrl+K: меню · Tab: Build/Plan · Ctrl+O: модель · F1: помощь"), style="dim")
+        footer.append(tr("Tab: Build/Plan · Ctrl+O: модель · F1: все клавиши"), style="dim")
         return AnimatedLogo(footer, animate=self.settings.animations, id="welcome")
 
     def on_mount(self) -> None:
@@ -247,7 +217,6 @@ class AnixApp(App):
         bar.show(req)
         prompt = self.query_one(PromptInput)
         prompt.permission_handler = self._resolve_permission
-        prompt.set_hint(tr("Enter — разрешить · Esc — отклонить · или напишите словами, как сделать иначе…"))
         prompt.focus()
         indicator = self.query_one(ActivityIndicator)
         indicator.set_phase(tr("Ждёт разрешения: Enter / Esc"), paused=True)
@@ -257,7 +226,6 @@ class AnixApp(App):
         finally:
             self._pending = None
             prompt.permission_handler = None
-            self._sync_prompt_hint()
             bar.hide()
             indicator.set_phase(tr('Выполняет: {0}', req.title))
 
@@ -284,19 +252,8 @@ class AnixApp(App):
         if self.settings.full_access and self._pending is not None:
             self._resolve_permission("once")
 
-    def _sync_prompt_hint(self) -> None:
-        try:
-            prompt = self.query_one(PromptInput)
-        except Exception:
-            return
-        if self._agent_busy:
-            prompt.set_hint(tr("Агент работает… Напишите следующее сообщение (в очередь) или /btw <вопрос>…"))
-        else:
-            prompt.set_hint(tr("Напишите задачу (Enter — отправить · / — команды · @ — файлы · Alt+V — скриншот)…"))
-
     def _refresh_bars(self) -> None:
         self._pulse_brand(force=True)
-        self._sync_prompt_hint()
         mode = self.agent.mode if self.agent else self._agent_mode
         goal_on = bool(self.agent and self.agent.active_goal)
         badge = self.query_one("#mode", Chip)
@@ -308,7 +265,7 @@ class AnixApp(App):
             if self.settings.reasoning_effort:
                 model.append(f" · {self.settings.reasoning_effort}", style="dim")
         else:
-            model = Text(tr("Модель не подключена — нажмите здесь"), style="bold yellow")
+            model = Text(tr("модель не подключена · ctrl+o"), style="dim")
         s = self.session
         usage = Text(f"↑{_tokens(s.tokens_in)} ↓{_tokens(s.tokens_out)}", style="dim")
         if s.tokens_cached:
@@ -1262,49 +1219,6 @@ class AnixApp(App):
                 self.call_after_refresh(self.action_projects)
 
         self.push_screen(SetupScreen(self.settings, self.auth, self.config_base), done)
-
-    def action_quick_menu(self) -> None:
-        if isinstance(self.screen, QuickMenuScreen):
-            return
-        items = [
-            ("connect", tr("Подключить модель"), tr("выбрать провайдера, ключ и модель"), "Ctrl+O"),
-            ("project", tr("Выбрать проект"), tr("открыть папку или склонировать с GitHub"), "Ctrl+P"),
-            ("init", tr("Изучить проект"), tr("агент разберёт код и создаст AGENTS.md"), "/init"),
-            ("goal", tr("Поставить цель"), tr("автономная работа до полной проверки"), "/goal"),
-            ("btw", tr("Быстрый вопрос"), tr("спросить без изменения истории диалога"), "/btw"),
-            ("browser", tr("Встроенный браузер"), tr("открыть сайт/localhost прямо в окне"), "Ctrl+B"),
-            ("review", tr("Проверить изменения"), tr("поиск багов и рисков в текущем коде"), "/review"),
-            ("test", tr("Запустить тесты"), tr("найти тесты, прогнать и починить"), "/test"),
-            ("commit", tr("Сделать коммит"), tr("подготовить и закоммитить изменения"), "/commit"),
-            ("undo", tr("Откатить правки"), tr("вернуть файлы к состоянию до ответа"), "/undo"),
-            ("redo", tr("Вернуть правки"), tr("повторить откаченные правки"), "/redo"),
-            ("mode", tr("Режим Build / Plan"), tr("править код или только читать/планировать"), "Tab"),
-            ("permissions", tr("Полный доступ"), tr("включить/выключить запросы подтверждений"), "F2"),
-            ("image", tr("Вставить скриншот"), tr("прикрепить изображение из буфера обмена"), "Alt+V"),
-            ("sessions", tr("Прошлые сессии"), tr("вернуться к предыдущему диалогу"), "Ctrl+S"),
-            ("new", tr("Новая сессия"), tr("начать чистый диалог в этом проекте"), "Ctrl+N"),
-            ("theme", tr("Выбрать тему"), tr("сменить цвета интерфейса с предпросмотром"), "Ctrl+T"),
-            ("language", tr("Сменить язык"), tr("переключить Русский / English"), "/language"),
-            ("doctor", tr("Проверка системы"), tr("проверить модель, git, ripgrep, браузер"), "/doctor"),
-            ("help", tr("Справка"), tr("все горячие клавиши и команды"), "F1"),
-        ]
-
-        def done(choice: str | None) -> None:
-            if not choice:
-                self.query_one(PromptInput).focus()
-                return
-            if choice == "goal":
-                self._prefill("/goal ")
-            elif choice == "btw":
-                self._prefill("/btw ")
-            elif choice == "browser":
-                self.action_toggle_browser()
-            elif choice in ("init", "review", "test", "commit"):
-                self._run_starter_command(f"/{choice}")
-            else:
-                self._command(f"/{choice}")
-
-        self.push_screen(QuickMenuScreen(items), done)
 
     async def _reset_chat(self) -> None:
         chat = self.query_one("#chat", VerticalScroll)

@@ -305,17 +305,15 @@ def test_project_mcp_skills_global_rules_and_wal(tmp_path):
 
 def test_tui_boots_with_browser_pane_and_todo_bar(tmp_path):
     from anixcode.tui.app import AnixApp
-    from anixcode.tui.screens import QuickMenuScreen, SetupScreen
-    from anixcode.tui.widgets import BrowserPane, PromptInput, QuickActionBar, TodoBar
+    from anixcode.tui.screens import SetupScreen
+    from anixcode.tui.widgets import BrowserPane, TodoBar
 
     async def go():
         store = Store(tmp_path / "tui.db")
         app = AnixApp(tmp_path, Settings(provider="deepseek", model="deepseek-chat", animations=False),
                       store, base=tmp_path)
         async with app.run_test() as pilot:
-            # Centered logo & QuickActionBar are visible on start
             assert app.query_one("#welcome") is not None
-            assert app.query_one(QuickActionBar) is not None
             pane = app.query_one(BrowserPane)
             todos = app.query_one(TodoBar)
             assert not pane.display and not todos.display
@@ -328,16 +326,6 @@ def test_tui_boots_with_browser_pane_and_todo_bar(tmp_path):
             app.action_reasoning("medium")
             await pilot.pause()
             assert app.settings.reasoning_effort == "medium"
-            # Prefill helper fills /goal cleanly for beginners
-            app._prefill("/goal ")
-            assert app.query_one(PromptInput).text == "/goal "
-            # Quick menu (Ctrl+K) opens and closes cleanly
-            app.action_quick_menu()
-            await pilot.pause()
-            assert isinstance(app.screen, QuickMenuScreen)
-            app.screen.action_close()
-            await pilot.pause()
-            # Setup wizard opens cleanly with pre-filled defaults
             app.action_connect()
             await pilot.pause()
             assert isinstance(app.screen, SetupScreen)
