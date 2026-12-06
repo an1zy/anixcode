@@ -172,8 +172,9 @@ class AnimatedLogo(Static):
         line = sub[:shown].ljust(len(sub))
         for i, ch in enumerate(line):
             text.append(ch, _style(self._gradient.at(i / len(sub) * 0.4 - t * 0.07)))
-        text.append("\n")
-        text.append_text(self.logo_footer)
+        if self.logo_footer.plain:
+            text.append("\n")
+            text.append_text(self.logo_footer)
         self.update(text)
 
 

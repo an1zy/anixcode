@@ -124,11 +124,7 @@ class AnixApp(App):
             yield Chip("", self.action_toggle_access, id="status-access")
 
     def _welcome(self) -> Static:
-        footer = Text()
-        footer.append(f"v{__version__}\n\n", style="dim")
-        footer.append(tr("Опишите задачу: агент сам прочитает код, внесёт правки и запустит команды.\n"), style="dim")
-        footer.append(tr("Tab: Build/Plan · Ctrl+O: модель · F1: все клавиши"), style="dim")
-        return AnimatedLogo(footer, animate=self.settings.animations, id="welcome")
+        return AnimatedLogo(Text(), animate=self.settings.animations, id="welcome")
 
     def on_mount(self) -> None:
         import contextlib
