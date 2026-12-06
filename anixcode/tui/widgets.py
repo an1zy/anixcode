@@ -12,8 +12,9 @@ from rich.text import Text
 from textual import events
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
-from textual.widgets import Markdown, OptionList, Static, TextArea
+from textual.widgets import Input, Markdown, OptionList, Static, TextArea
 
+from ..browser import BrowserPage, render_png_preview
 from ..images import ImageAttachment, extract_pasted_image_paths, is_image_path
 from ..mentions import MENTION
 from ..tools import ToolResult
@@ -21,7 +22,11 @@ from ..tools import ToolResult
 _PREFIX = re.compile(r"(?:^|\s)@([^\s@]*)$")
 _CMD_PREFIX = re.compile(r"^/([a-z0-9_-]*)$", re.IGNORECASE)
 
-TOOL_ICONS = {"read": "→", "ls": "▤", "glob": "⌕", "grep": "⌕", "edit": "✎", "write": "✎", "bash": "$"}
+TOOL_ICONS = {
+    "read": "→", "ls": "▤", "glob": "⌕", "grep": "⌕",
+    "edit": "✎", "multi_edit": "✎", "write": "✎", "bash": "$",
+    "todo": "☑", "web_fetch": "🌐", "browser": "🧭", "subagent": "⚡",
+}
 
 
 class Chip(Static):
@@ -391,7 +396,18 @@ class ToolCard(Vertical):
         self.tool_header = Static(classes="tool-header")
         self.tool_body = VerticalScroll(classes="tool-body")
         self.tool_output = Static()
+        self._streamed_chunks: list[str] = []
         self._set_header("◌", "")
+
+    def append_output(self, chunk: str) -> None:
+        """Stream live command output into the card while running."""
+        self._streamed_chunks.append(chunk)
+        joined = "".join(self._streamed_chunks)
+        lines = joined.splitlines()
+        tail = "\n".join(lines[-80:])
+        self.tool_output.update(Text(tail, style="dim"))
+        self.add_class("open")
+        self.tool_body.scroll_end(animate=False)
 
     def compose(self):
         yield self.tool_header
@@ -434,8 +450,8 @@ class ToolCard(Vertical):
                                             background_color="default"))
             if result.added + result.removed <= 30:
                 self.add_class("open")  # small diffs are shown right away
-        elif result.output and (self.tool in ("bash", "grep", "glob", "ls") or self.tool.startswith("mcp__")) \
-                or result.error:
+        elif result.output and (self.tool in ("bash", "grep", "glob", "ls", "todo", "browser", "web_fetch", "subagent")
+                                or self.tool.startswith("mcp__")) or result.error:
             out = result.output.strip()
             lines = out.splitlines()
             shown = "\n".join(lines[:200]) + (tr('\n… ещё {0} строк', len(lines) - 200) if len(lines) > 200 else "")
@@ -449,3 +465,134 @@ class ToolCard(Vertical):
 
     def on_click(self) -> None:
         self.toggle_class("open")
+
+
+class BtwCard(Vertical):
+    """Ephemeral /btw side-question card: never added to session history, dismissible."""
+
+    def __init__(self, question: str) -> None:
+        super().__init__(classes="btw-card")
+        self._question = question
+        self._body = Static(Text("…", style="dim"), classes="btw-body")
+        self._chunks: list[str] = []
+
+    def compose(self):
+        with Horizontal(classes="btw-header"):
+            yield Static(Text.assemble(("btw ", "bold reverse"), ("  " + self._question, "bold")), classes="btw-title")
+            yield Chip(" × ", self._dismiss, classes="chip no")
+        yield self._body
+
+    def _dismiss(self) -> None:
+        self.remove()
+
+    def append_text(self, chunk: str) -> None:
+        self._chunks.append(chunk)
+        self._body.update(Text("".join(self._chunks)))
+
+    def show_error(self, message: str) -> None:
+        self._body.update(Text(f"✗ {message}", style="red"))
+
+    def finish(self) -> None:
+        if not self._chunks:
+            self._body.update(Text(tr("(пустой ответ)"), style="dim"))
+
+
+class TodoBar(Static):
+    """Compact live checklist bar shown above the composer when the agent uses the todo tool."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__("", **kwargs)
+        self.display = False
+
+    def set_items(self, items: list[dict[str, str]]) -> None:
+        if not items:
+            self.display = False
+            self.update("")
+            return
+        done = sum(1 for x in items if x.get("status") == "done")
+        out = Text()
+        out.append(tr("☑ Задачи {0}/{1}", done, len(items)), style="bold")
+        for item in items[:6]:
+            st = item.get("status", "pending")
+            mark, style = {"done": ("✓", "green dim"), "in_progress": ("◐", "bold yellow")}.get(st, ("○", "dim"))
+            out.append(f"\n  {mark} ", style=style)
+            out.append(str(item.get("content", ""))[:90], style="strike dim" if st == "done" else style)
+        if len(items) > 6:
+            out.append(tr("\n  … ещё {0}", len(items) - 6), style="dim")
+        self.update(out)
+        self.display = True
+
+
+class BrowserPane(Vertical):
+    """Embedded in-app headless browser viewer (never opens an external full-screen window)."""
+
+    def __init__(self, on_open, on_back, on_reload, on_close, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._on_open = on_open
+        self._on_back = on_back
+        self._on_reload = on_reload
+        self._on_close = on_close
+        self.url_input = Input(placeholder="https://... / http://localhost:3000", id="browser-url")
+        self.meta = Static(tr("🧭 Встроенный headless-браузер (без всплывающих окон)"), id="browser-meta")
+        self.preview = Static("", id="browser-preview")
+        self.body = Static("", id="browser-body")
+        self.display = False
+
+    def compose(self):
+        with Horizontal(id="browser-bar"):
+            yield Chip(" ← ", self._on_back, classes="chip no")
+            yield Chip(" ↻ ", self._on_reload, classes="chip no")
+            yield self.url_input
+            yield Chip(" × ", self._on_close, classes="chip no")
+        yield self.meta
+        with VerticalScroll(id="browser-scroll"):
+            yield self.preview
+            yield self.body
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "browser-url" and event.value.strip():
+            self._on_open(event.value.strip())
+
+    def render_page(self, page: BrowserPage) -> None:
+        if page.url and self.url_input.value != page.url:
+            self.url_input.value = page.url
+        if not page.url:
+            self.meta.update(Text(tr("🧭 Встроенный headless-браузер — введите адрес или /browser <url>"), style="dim"))
+            self.preview.update("")
+            self.preview.display = False
+            self.body.update("")
+            return
+        eng = "HEADLESS CHROMIUM" if page.engine == "playwright" else "HTTP"
+        meta = Text()
+        meta.append(f" {eng} ", style="bold reverse")
+        if page.status:
+            meta.append(f" {page.status} ", style="green" if page.status < 400 else "red")
+        meta.append("  " + (page.title or page.url)[:70], style="bold")
+        self.meta.update(meta)
+
+        shot_preview = render_png_preview(page.screenshot, max_width=56, max_height=14) if page.screenshot else None
+        if shot_preview is not None:
+            self.preview.update(shot_preview)
+            self.preview.display = True
+        else:
+            self.preview.update("")
+            self.preview.display = False
+
+        content = Text()
+        errs = [c for c in page.console if c.startswith(("[error]", "[pageerror]"))]
+        if errs:
+            content.append(tr("Ошибки консоли:\n"), style="bold red")
+            for e in errs[-6:]:
+                content.append(f"  {e}\n", style="red")
+            content.append("\n")
+        body_text = (page.text or "").strip()
+        if len(body_text) > 12_000:
+            body_text = body_text[:12_000] + "\n…"
+        content.append(body_text or tr("(пустая страница)"))
+        if page.links:
+            content.append(tr("\n\nСсылки:\n"), style="bold")
+            for i, (lbl, href) in enumerate(page.links[:25], 1):
+                content.append(f"  [{i}] ", style="bold")
+                content.append(f"{lbl} ", style="")
+                content.append(f"{href}\n", style="dim")
+        self.body.update(content)

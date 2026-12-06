@@ -31,6 +31,13 @@ class Settings:
     permissions: dict[str, str] = field(default_factory=lambda: {"edit": "ask", "exec": "ask"})
     max_steps: int = 50
     full_access: bool = False  # the agent edits and runs commands without asking
+    confirm_dangerous: bool = False  # if true, dangerous shell commands still ask even in full_access
+    protect_secrets: bool = True  # warn/ask before reading .env, private keys, credentials
+    reasoning_effort: str = ""  # "" | "low" | "medium" | "high"
+    command_allow: list[str] = field(default_factory=list)  # shell patterns always allowed (e.g. "pytest*")
+    command_deny: list[str] = field(default_factory=list)  # shell patterns always blocked (even in full_access)
+    hooks: dict[str, str] = field(default_factory=dict)  # e.g. {"post_edit": "ruff check {path}"}
+    goal_max_rounds: int = 8  # auto-continuation rounds for /goal
     language: str = ""  # "ru" | "en"; empty = system language (applied on restart)
     context_window: int = 0  # model context size in tokens; 0 = guess from the model name
     airpc: bool = True  # report activity to AI-RPC (Discord status) when it is running
@@ -78,7 +85,49 @@ def load_settings(base: Path | None = None) -> Settings:
                          if isinstance(p, str)]
     s.mcp_servers = {str(k): v for k, v in (s.mcp_servers.items() if isinstance(s.mcp_servers, dict) else [])
                      if isinstance(v, dict)}
+    s.command_allow = [str(x) for x in (s.command_allow if isinstance(s.command_allow, list) else []) if isinstance(x, str)]
+    s.command_deny = [str(x) for x in (s.command_deny if isinstance(s.command_deny, list) else []) if isinstance(x, str)]
+    s.hooks = {str(k): str(v) for k, v in (s.hooks.items() if isinstance(s.hooks, dict) else [])
+               if isinstance(k, str) and isinstance(v, str)}
+    if s.reasoning_effort not in ("", "low", "medium", "high"):
+        s.reasoning_effort = ""
     return s
+
+
+def load_project_mcp(root: Path) -> dict[str, dict[str, Any]]:
+    """Load project-local MCP server configs from .anixcode/mcp.json or .mcp.json."""
+    merged: dict[str, dict[str, Any]] = {}
+    for rel in (".mcp.json", ".anixcode/mcp.json", ".anixcode/settings.json"):
+        p = root / rel
+        if not p.is_file():
+            continue
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        block = raw.get("mcpServers") if "mcpServers" in raw else raw.get("mcp_servers")
+        if isinstance(block, dict):
+            for k, v in block.items():
+                if isinstance(v, dict):
+                    merged[str(k)] = v
+    return merged
+
+
+def load_project_hooks(root: Path) -> dict[str, str]:
+    """Load optional project hooks from .anixcode/settings.json."""
+    p = root / ".anixcode" / "settings.json"
+    if not p.is_file():
+        return {}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    hooks = raw.get("hooks") if isinstance(raw, dict) else None
+    if not isinstance(hooks, dict):
+        return {}
+    return {str(k): str(v) for k, v in hooks.items() if isinstance(k, str) and isinstance(v, str)}
 
 
 def save_settings(s: Settings, base: Path | None = None) -> None:

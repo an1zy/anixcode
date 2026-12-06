@@ -6,6 +6,7 @@ PowerShell. The real protection is that every command needs the user's approval.
 from __future__ import annotations
 from .i18n import tr
 
+import fnmatch
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -83,3 +84,41 @@ def check_command(command: str, root: Path | None = None) -> Risk:
         risk.warnings.append(tr('затрагивает файлы вне папки проекта ({0})', hit.strip()))
         break
     return risk
+
+
+def match_command_pattern(command: str, patterns: list[str]) -> str | None:
+    """Return the first matching pattern (glob or prefix) for a shell command, else None."""
+    norm = " ".join(command.split()).strip()
+    if not norm or not patterns:
+        return None
+    low = norm.lower()
+    for pat in patterns:
+        p = " ".join(pat.split()).strip()
+        if not p:
+            continue
+        plow = p.lower()
+        if any(ch in plow for ch in "*?["):
+            if fnmatch.fnmatch(low, plow):
+                return pat
+        elif low == plow or low.startswith(plow + " "):
+            return pat
+    return None
+
+
+_SENSITIVE_NAMES = frozenset({
+    ".env", ".env.local", ".env.production", ".env.development", ".env.staging",
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", ".npmrc", ".pypirc", ".netrc",
+    "credentials.json", "service-account.json", "secrets.json", "secrets.yaml", "secrets.yml",
+    "auth.json",
+})
+_SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx")
+
+
+def sensitive_file_reason(path: Path) -> str | None:
+    """Return a human-readable warning if reading ``path`` might expose secrets, else None."""
+    name = path.name.lower()
+    if name in _SENSITIVE_NAMES or (name.startswith(".env.") and not name.endswith((".example", ".sample", ".template"))):
+        return tr("файл может содержать секреты или ключи ({0})", path.name)
+    if name.endswith(_SENSITIVE_SUFFIXES):
+        return tr("файл приватного ключа или сертификата ({0})", path.name)
+    return None

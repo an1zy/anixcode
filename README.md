@@ -73,6 +73,7 @@ The interface language follows your system (Russian or English). Switch it with 
 | `Ctrl+O` | model and key |
 | `Ctrl+N` / `Ctrl+S` | new session / past sessions |
 | `Ctrl+T` | theme picker with preview: ANIX (peach), Noir (black & white), Tokyo Night, Catppuccin, Dracula, Nord… |
+| `Ctrl+B` | toggle the built-in headless browser panel inside the terminal (no external popup windows) |
 | `Alt+V` | paste an image from clipboard (screenshot or copied file) |
 | `F1` | help |
 
@@ -128,6 +129,11 @@ The set follows Claude Code and OpenCode.
 | `/export` | save the session as Markdown |
 | `/doctor` | check git, ripgrep, connection to the model, AI-RPC |
 | `/mcp [add|remove|on|off|tools|reload]` | MCP servers: list, add, remove, turn on/off, show tools, restart |
+| `/goal <objective\|stop>` | autonomous mode: keep iterating and verifying until the goal is complete |
+| `/btw <question>` | quick side question using current context without modifying session history (works while the agent runs) |
+| `/browser [url\|close]` | open or toggle the built-in headless browser pane inside ANIX Code |
+| `/skills` | list discovered project and global `SKILL.md` skills |
+| `/reasoning [off\|low\|medium\|high]` | set model reasoning effort |
 | `/image [path\|clear]`, `/img` | attach an image from clipboard or file, or clear attachments |
 | `/language` | interface language: Русский / English (after a restart) |
 
@@ -166,9 +172,11 @@ anixcode models                              # list the provider's models
 | `read` | reads a file with line numbers, big files in parts |
 | `ls`, `glob` | folder tree, find files by pattern |
 | `grep` | search in code (ripgrep if installed) |
-| `edit` | precise text replacement; the file must have been read and not changed since |
+| `edit`, `multi_edit` | precise and atomic multi-hunk text replacement (with whitespace-tolerant fallback) |
 | `write` | new file or full rewrite |
-| `bash` | commands: tests, git, builds (PowerShell on Windows) |
+| `bash` | commands: tests, git, builds with live streaming output (PowerShell on Windows) |
+| `browser`, `web_fetch` | built-in headless browser (Playwright Chromium / HTTP) & page reader inside ANIX Code |
+| `subagent`, `todo` | isolated read-only research subagent and live task checklist |
 
 File tools never leave the project folder. Edits and commands need approval unless full access is on.
 Fine-tuning in `settings.json`: `"permissions": {"edit": "ask", "exec": "ask"}` (`ask` / `allow` / `deny`).
@@ -243,5 +251,6 @@ anixcode/
 - [x] `/review`, `/commit`, `/test`…, own commands from `.md`, `!` and `#`
 - [x] English interface
 - [x] MCP servers
-- [ ] Several agents in parallel
+- [x] Parallel read-only tools & isolated subagents
+- [x] Built-in headless browser (`/browser`), `/goal`, `/btw`
 - [ ] Desktop version

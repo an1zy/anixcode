@@ -17,26 +17,30 @@ from textual.widgets import OptionList, Static, TextArea
 
 from .. import __version__, commands, projects, providers
 from ..agent import (
-    Agent, AgentError, Attached, Compacted, Compacting, PermissionRequest, StepFinished, ToolFinished, ToolStarted,
+    Agent, AgentError, Attached, Compacted, Compacting, GoalProgress, PermissionRequest, StepFinished,
+    TodosUpdated, ToolFinished, ToolOutputDelta, ToolStarted,
 )
+from ..airpc import AirpcReporter
+from ..browser import BrowserError, BrowserPage, HeadlessBrowser, playwright_available
 from ..danger import check_command
 from ..images import (
     MAX_IMAGES_PER_MESSAGE, ImageAttachment, ImageError, content_image_count, content_text, extract_pasted_image_paths,
     load_image, read_clipboard_images,
 )
+from ..llm import (
+    AnthropicClient, LLMClient, LLMError, ReasoningDelta, Retrying, TextDelta, estimate_cost, format_cost, make_client,
+)
 from ..mcp import McpError, McpManager, parse_add, status_rows
 from ..mentions import index_files, rank_paths
-from ..tools import ToolContext, default_tools
-from ..airpc import AirpcReporter
-from ..llm import LLMClient, LLMError, ReasoningDelta, Retrying, TextDelta
-from ..settings import Credentials, Settings, config_dir, load_auth, load_settings, save_settings
+from ..prompts import discover_skills
+from ..settings import Credentials, Settings, config_dir, load_auth, load_project_mcp, load_settings, save_settings
 from ..storage import Session, Store
-from ..tools import ToolResult
+from ..tools import ToolContext, ToolResult, default_tools
 from .anim import THEME_LABELS, ActivityIndicator, AnimatedLogo, Gradient, make_themes, palette
 from .screens import HelpScreen, ProjectScreen, SessionsScreen, SetupScreen, ThemeScreen
 from .widgets import (
-    AssistantMessage, AttachmentBar, Chip, ErrorMessage, MentionList, Notice, PermissionBar, PromptInput,
-    ReasoningBlock, ToolCard, UserMessage,
+    AssistantMessage, AttachmentBar, BrowserPane, BtwCard, Chip, ErrorMessage, MentionList, Notice, PermissionBar,
+    PromptInput, ReasoningBlock, TodoBar, ToolCard, UserMessage,
 )
 
 def _tokens(n: int) -> str:
@@ -64,6 +68,7 @@ class AnixApp(App):
         Binding("ctrl+n", "new_session", tr("Новая"), show=False),
         Binding("ctrl+s", "sessions", tr("Сессии"), show=False),
         Binding("ctrl+t", "cycle_theme", tr("Тема"), show=False),
+        Binding("ctrl+b", "toggle_browser", tr("Браузер"), show=False),
         Binding("alt+v", "paste_image", tr("Вставить фото"), priority=True, show=False),
         Binding("f1", "help", tr("Помощь"), show=False),
         Binding("ctrl+q", "quit", tr("Выход"), priority=True, show=False),
@@ -86,19 +91,28 @@ class AnixApp(App):
         self.session: Session = store.create(str(self.project_root), settings.model)
         self.agent: Agent | None = None
         self.mcp: McpManager | None = None
-        self._llm_client: LLMClient | None = None
+        self._llm_client: LLMClient | AnthropicClient | None = None
+        self._browser: HeadlessBrowser = HeadlessBrowser(on_update=self._on_browser_update)
         self._agent_busy = False
         self._agent_mode = "build"
         self._pending_images: list[ImageAttachment] = []
+        self._queued_prompts: list[tuple[str, str | None, list[ImageAttachment] | None]] = []
 
     # -- layout --------------------------------------------------------------------
     def compose(self) -> ComposeResult:
         with Horizontal(id="header"):
             yield Brand(id="brand")
+            yield Chip(" 🧭 ", self.action_toggle_browser, id="browser-chip")
             yield Static(id="mode")
-        with VerticalScroll(id="chat"):
-            yield self._welcome()
+        with Horizontal(id="workspace"):
+            with VerticalScroll(id="chat"):
+                yield self._welcome()
+            yield BrowserPane(
+                self._browser_open_url, self._browser_back, self._browser_reload, self._browser_hide,
+                id="browser-pane",
+            )
         with Vertical(id="composer"):
+            yield TodoBar(id="todos")
             yield ActivityIndicator(id="activity")
             yield PermissionBar(self._resolve_permission, id="permission")
             yield AttachmentBar(self._remove_image, id="attachments")
@@ -154,26 +168,37 @@ class AnixApp(App):
         cred = self.auth.get(self.settings.provider, Credentials())
         if self._llm_client is not None:
             asyncio.create_task(self._llm_client.aclose())
-        self._llm_client = LLMClient(cred.base_url or p.base_url, cred.api_key)
+        self._llm_client = make_client(
+            cred.base_url or p.base_url, cred.api_key,
+            provider=self.settings.provider, reasoning_effort=self.settings.reasoning_effort,
+        )
         self.agent = Agent(self._llm_client, self.settings.model, self.project_root, self.settings, ask=self._ask_permission,
                            reporter=AirpcReporter(self.settings.airpc), provider=self.settings.provider,
                            tools=default_tools() | (self.mcp.tools() if self.mcp else {}))
+        self.agent.ctx.browser = self._browser
         self.agent.mode = old_mode
 
+    def _effective_mcp_servers(self) -> dict[str, dict[str, Any]]:
+        return {**self.settings.mcp_servers, **load_project_mcp(self.project_root)}
+
     async def _start_mcp(self) -> None:
-        """Start the MCP servers from settings.json in the background; the chat works meanwhile."""
+        """Start global + project MCP servers in the background; the chat works meanwhile."""
         if self.agent:
             self.agent.tools = default_tools()  # no stale tools of the old project while we restart
+            if "subagent" not in self.agent.tools:
+                from ..agent import SubagentTool
+                self.agent.tools["subagent"] = SubagentTool(self.agent)
         if self.mcp is not None:
             await self.mcp.close()
             self.mcp = None
-        if not self.settings.mcp_servers:
+        configs = self._effective_mcp_servers()
+        if not configs:
             return
-        mcp = McpManager(self.settings.mcp_servers, self.project_root)
+        mcp = McpManager(configs, self.project_root)
         await mcp.start()
         self.mcp = mcp
         if self.agent:
-            self.agent.tools = default_tools() | mcp.tools()
+            self.agent.tools = self.agent.tools | mcp.tools()
         # toasts, not chat notices: the agent may already be streaming an answer into the chat
         if mcp.servers:
             self._notify_plain(tr("🔌 MCP подключены: {0}", ", ".join(f"{s.name} ({len(s.tools)})" for s in mcp.servers)),
@@ -230,15 +255,24 @@ class AnixApp(App):
     def _refresh_bars(self) -> None:
         self._pulse_brand(force=True)
         mode = self.agent.mode if self.agent else self._agent_mode
+        goal_on = bool(self.agent and self.agent.active_goal)
         badge = self.query_one("#mode", Static)
-        badge.update("PLAN" if mode == "plan" else "BUILD")
-        badge.set_class(mode == "plan", "plan")
+        badge.update("GOAL" if goal_on else ("PLAN" if mode == "plan" else "BUILD"))
+        badge.set_class(mode == "plan" and not goal_on, "plan")
+        badge.set_class(goal_on, "goal")
         if self.settings.ready:
             model = Text(self.settings.model, style="bold")
+            if self.settings.reasoning_effort:
+                model.append(f" · {self.settings.reasoning_effort}", style="dim")
         else:
             model = Text(tr("модель не подключена · ctrl+o"), style="dim")
         s = self.session
         usage = Text(f"↑{_tokens(s.tokens_in)} ↓{_tokens(s.tokens_out)}", style="dim")
+        if s.tokens_cached:
+            usage.append(f" ⚡{_tokens(s.tokens_cached)}", style="green dim")
+        cost_str = format_cost(estimate_cost(self.settings.model, s.tokens_in, s.tokens_out, s.tokens_cached))
+        if cost_str:
+            usage.append(f" {cost_str}", style="dim")
         if self.agent and s.messages:
             pct = int(self.agent.context_usage(s) * 100)
             usage.append(tr("   контекст "), style="dim")
@@ -436,10 +470,10 @@ class AnixApp(App):
         if text.startswith("/") and len(text) > 1 and not text.startswith("//"):
             self._command(text)
             return
-        if self._agent_busy:
-            self.notify(tr("Агент ещё работает. Esc — остановить."), severity="warning")
-            return
         if text.startswith("!") and len(text) > 1:
+            if self._agent_busy:
+                self.notify(tr("Агент ещё работает. Esc — остановить."), severity="warning")
+                return
             self.run_shell(text[1:].strip())  # like Claude Code: run it yourself, the agent sees the output
             return
         if text.startswith("#") and not text.startswith("##") and len(text) > 1:
@@ -452,6 +486,11 @@ class AnixApp(App):
         if images:
             self._pending_images.clear()
             self._sync_attachments()
+        if self._agent_busy:
+            self._queued_prompts.append((text, None, images or None))
+            preview = text[:60] + ("…" if len(text) > 60 else "")
+            self._post_notice(Text(tr("⏳ Поставлено в очередь ({0}): {1}", len(self._queued_prompts), preview), style="dim"))
+            return
         self.run_agent(text, images=images or None)
 
     def _command(self, text: str) -> None:
@@ -486,13 +525,25 @@ class AnixApp(App):
         if cmd.action == "image":
             self.action_image(args)
             return
+        if cmd.action == "goal":
+            self.action_goal(args)
+            return
+        if cmd.action == "btw":
+            self.action_btw(args)
+            return
+        if cmd.action == "browser":
+            self.action_browser(args)
+            return
+        if cmd.action == "reasoning":
+            self.action_reasoning(args)
+            return
         actions = {
             "help": self.action_help, "new": self.action_new_session, "sessions": self.action_sessions,
             "undo": self.action_undo, "redo": self.action_redo, "compact": self.action_compact,
             "connect": self.action_connect, "project": self.action_projects, "theme": self.action_cycle_theme,
             "mode": self.action_toggle_mode, "permissions": self.action_toggle_access,
             "status": self.action_status, "export": self.action_export, "doctor": self.action_doctor,
-            "language": self.action_language,
+            "language": self.action_language, "skills": self.action_skills,
             "exit": self.exit,
         }
         actions[cmd.action]()
@@ -533,7 +584,7 @@ class AnixApp(App):
     # -- the agent run -------------------------------------------------------------
     @work(exclusive=True, group="agent")
     async def run_agent(self, text: str, display: str | None = None,
-                        images: list[ImageAttachment] | None = None) -> None:
+                        images: list[ImageAttachment] | None = None, goal_mode: bool = False) -> None:
         assert self.agent is not None
         chat = self.query_one("#chat", VerticalScroll)
         for w in chat.query("#welcome"):
@@ -549,8 +600,10 @@ class AnixApp(App):
         indicator = self.query_one(ActivityIndicator)
         indicator.motion = self.settings.animations
         indicator.start()
+        stream = self.agent.run_goal(self.session, text, images=images) if goal_mode else self.agent.run(
+            self.session, text, images=images)
         try:
-            async for ev in self.agent.run(self.session, text, images=images):
+            async for ev in stream:
                 if isinstance(ev, Attached):
                     items = [*ev.paths, *(f"🖼 {name}" for name in ev.images)]
                     await chat.mount(Notice(tr("📎 Прикреплено: ") + ", ".join(items)))
@@ -583,10 +636,28 @@ class AnixApp(App):
                     card = ToolCard(ev.tool, ev.title, ev.kind, full_title=full, dangerous=ev.dangerous)
                     cards[ev.call_id] = card
                     await chat.mount(card)
+                elif isinstance(ev, ToolOutputDelta):
+                    if ev.call_id in cards:
+                        cards[ev.call_id].append_output(ev.chunk)
                 elif isinstance(ev, ToolFinished):
                     if ev.call_id in cards:
                         cards[ev.call_id].finish(ev.result)
                     indicator.set_phase(tr("Думает"))
+                elif isinstance(ev, TodosUpdated):
+                    self.query_one(TodoBar).set_items(ev.items)
+                elif isinstance(ev, GoalProgress):
+                    if assistant is not None:
+                        await assistant.finish()
+                        assistant = None
+                    self._refresh_bars()
+                    if ev.status == "running" and ev.round > 1:
+                        await chat.mount(Notice(Text(tr("🎯 Цель · раунд {0}/{1}", ev.round, ev.max_rounds), style="bold yellow")))
+                    elif ev.status == "complete":
+                        await chat.mount(Notice(Text(tr("🎯 Цель достигнута ({0}/{1})", ev.round, ev.max_rounds), style="bold green")))
+                    elif ev.status == "blocked":
+                        await chat.mount(Notice(Text(tr("🎯 Цель заблокирована ({0}/{1})", ev.round, ev.max_rounds), style="bold yellow")))
+                    elif ev.status == "limit":
+                        await chat.mount(Notice(Text(tr("🎯 Достигнут лимит раундов цели ({0})", ev.max_rounds), style="yellow")))
                 elif isinstance(ev, StepFinished):
                     self._refresh_bars()
                 elif isinstance(ev, AgentError):
@@ -604,6 +675,7 @@ class AnixApp(App):
                     self._refresh_bars()
                 self._scroll()
         except asyncio.CancelledError:
+            self._queued_prompts.clear()
             await chat.mount(Notice(tr("⏹ Остановлено")))
         finally:
             indicator.stop()
@@ -614,6 +686,166 @@ class AnixApp(App):
             self._agent_busy = False
             self._refresh_bars()
             self._scroll()
+            if self._queued_prompts and self.agent is not None:
+                nxt_text, nxt_display, nxt_imgs = self._queued_prompts.pop(0)
+                self.call_after_refresh(self.run_agent, nxt_text, nxt_display, nxt_imgs)
+
+    # -- /goal, /btw, /browser, /skills, /reasoning ----------------------------------
+    def action_goal(self, args: str = "") -> None:
+        goal = args.strip()
+        if goal.lower() in ("stop", "cancel", "off"):
+            if self._agent_busy and self.agent and self.agent.active_goal:
+                self.action_interrupt()
+                self.notify(tr("🎯 Режим цели остановлен"), timeout=2)
+            else:
+                self.notify(tr("Сейчас нет активной цели."), severity="warning")
+            return
+        if not goal:
+            if self.agent and self.agent.active_goal:
+                self._post_notice(Text(tr("🎯 Активная цель: {0}", self.agent.active_goal), style="bold yellow"))
+            else:
+                self.notify(tr("Использование: /goal <описание цели> · /goal stop"), severity="warning")
+            return
+        if not self.agent:
+            self.action_connect()
+            return
+        if self._agent_busy:
+            self.notify(tr("Агент ещё работает. Esc — остановить."), severity="warning")
+            return
+        if self.agent.mode == "plan":
+            self.action_toggle_mode()
+        images = list(self._pending_images)
+        if images:
+            self._pending_images.clear()
+            self._sync_attachments()
+        self.run_agent(goal, display=f"🎯 /goal {goal}", images=images or None, goal_mode=True)
+
+    def action_btw(self, args: str = "") -> None:
+        question = args.strip()
+        if not question:
+            self.notify(tr("Использование: /btw <быстрый вопрос>"), severity="warning")
+            return
+        if not self.agent:
+            self.action_connect()
+            return
+        self._run_btw(question)
+
+    @work(exclusive=False, group="btw")
+    async def _run_btw(self, question: str) -> None:
+        assert self.agent is not None
+        chat = self.query_one("#chat", VerticalScroll)
+        for w in chat.query("#welcome"):
+            await w.remove()
+        card = BtwCard(question)
+        await chat.mount(card)
+        self._scroll()
+        try:
+            async for ev in self.agent.ask_btw(self.session, question):
+                if isinstance(ev, TextDelta):
+                    card.append_text(ev.text)
+                elif isinstance(ev, AgentError):
+                    card.show_error(ev.message)
+                    return
+                self._scroll()
+            card.finish()
+        except asyncio.CancelledError:
+            card.finish()
+
+    def _on_browser_update(self, page: BrowserPage) -> None:
+        try:
+            pane = self.query_one(BrowserPane)
+            pane.render_page(page)
+            chip = self.query_one("#browser-chip", Chip)
+            if page.url:
+                chip.update(Text(" 🧭 " + (page.title or page.url)[:18] + " ", style="bold"))
+            else:
+                chip.update(" 🧭 ")
+        except Exception:
+            pass
+
+    def action_toggle_browser(self) -> None:
+        pane = self.query_one(BrowserPane)
+        pane.display = not pane.display
+        if pane.display:
+            pane.render_page(self._browser.page_state)
+
+    def _browser_hide(self) -> None:
+        self.query_one(BrowserPane).display = False
+        self.query_one(PromptInput).focus()
+
+    def _browser_open_url(self, url: str) -> None:
+        async def go() -> None:
+            pane = self.query_one(BrowserPane)
+            pane.display = True
+            pane.meta.update(Text(tr("🧭 Загружаю {0}…", url), style="yellow"))
+            try:
+                await self._browser.open(url)
+            except BrowserError as e:
+                self._notify_plain(str(e), severity="warning", timeout=6)
+                pane.render_page(self._browser.page_state)
+
+        self.run_worker(go(), group="browser", exclusive=True)
+
+    def _browser_back(self) -> None:
+        async def go() -> None:
+            try:
+                await self._browser.back()
+            except BrowserError as e:
+                self._notify_plain(str(e), severity="warning", timeout=4)
+
+        self.run_worker(go(), group="browser", exclusive=True)
+
+    def _browser_reload(self) -> None:
+        async def go() -> None:
+            try:
+                await self._browser.reload()
+            except BrowserError as e:
+                self._notify_plain(str(e), severity="warning", timeout=4)
+
+        self.run_worker(go(), group="browser", exclusive=True)
+
+    def action_browser(self, args: str = "") -> None:
+        arg = args.strip()
+        if arg.lower() in ("close", "off", "hide"):
+            self._browser_hide()
+            if arg.lower() == "close":
+                self.run_worker(self._browser.close(), group="browser", exclusive=True)
+            return
+        if not arg:
+            self.action_toggle_browser()
+            return
+        self._browser_open_url(arg)
+
+    def action_skills(self) -> None:
+        skills = discover_skills(self.project_root, self.config_base or config_dir())
+        out = Text(tr("📚 Навыки (SKILL.md)\n"), style="bold")
+        if not skills:
+            out.append(tr("  Пока нет ни одного. Положите SKILL.md в .anixcode/skills/<имя>/SKILL.md"), style="dim")
+        else:
+            for name, desc, path in skills:
+                out.append(f"  • {name}", style="bold")
+                if desc:
+                    out.append(f"  {desc}", style="dim")
+                out.append(f"\n    {path}\n", style="dim")
+        self._post_notice(out)
+
+    def action_reasoning(self, args: str = "") -> None:
+        val = args.strip().lower()
+        if not val:
+            cur = self.settings.reasoning_effort or tr("выкл")
+            self.notify(tr("Уровень размышлений: {0}. Задайте: /reasoning off|low|medium|high", cur), timeout=4)
+            return
+        if val in ("off", "none", "0"):
+            val = ""
+        elif val not in ("low", "medium", "high"):
+            self.notify(tr("Допустимые значения: off, low, medium, high"), severity="warning")
+            return
+        self.settings.reasoning_effort = val
+        save_settings(self.settings, self.config_base)
+        if not self._agent_busy:
+            self._build_agent()
+        self._refresh_bars()
+        self.notify(tr("Уровень размышлений: {0}", val or tr("выкл")), timeout=3)
 
     # -- actions ---------------------------------------------------------------------
     def _warn_if_unsuitable(self) -> None:
@@ -721,7 +953,10 @@ class AnixApp(App):
              if self.settings.ready else tr("не подключена (/connect)")),
             (tr("Режим"), ("PLAN" if self.agent and self.agent.mode == "plan" else "BUILD") + " · "
              + (tr("полный доступ") if self.settings.full_access else tr("спрашивать разрешение"))),
-            (tr("Токены"), f"↑{_tokens(s.tokens_in)} ↓{_tokens(s.tokens_out)}"),
+            (tr("Токены"), f"↑{_tokens(s.tokens_in)} ↓{_tokens(s.tokens_out)}"
+             + (f"  ⚡{_tokens(s.tokens_cached)}" if s.tokens_cached else "")
+             + ("  " + format_cost(estimate_cost(self.settings.model, s.tokens_in, s.tokens_out, s.tokens_cached))
+                if format_cost(estimate_cost(self.settings.model, s.tokens_in, s.tokens_out, s.tokens_cached)) else "")),
         ]
         if self.agent:
             rows.append((tr("Контекст"), tr('{0}% из ~{1}', int(self.agent.context_usage(s) * 100), _tokens(self.agent.window))))
@@ -796,6 +1031,9 @@ class AnixApp(App):
                 row(False, "git", tr("не найден: https://git-scm.com (нужен для /commit, /review, клонирования)"))
             row(True if shutil.which("rg") else None, "ripgrep",
                 tr("есть, поиск быстрый") if shutil.which("rg") else tr("нет (необязательно, ускоряет поиск)"))
+            row(True if playwright_available() else None, "playwright",
+                tr("есть, встроенный браузер с JS и скриншотами") if playwright_available()
+                else tr("нет (встроенный браузер работает в HTTP-режиме; для JS: pip install playwright)"))
             row(projects.is_git_repo(self.project_root), tr("проект"),
                 f"{self.project_root}" + ("" if projects.is_git_repo(self.project_root) else tr(" — не git-репозиторий")))
             row((self.project_root / "AGENTS.md").exists() or None, "AGENTS.md",
@@ -870,7 +1108,7 @@ class AnixApp(App):
 
     def _mcp_list(self) -> Text:
         out = Text(tr("🔌 MCP-серверы\n"), style="bold")
-        rows = status_rows(self.settings.mcp_servers, self.mcp)
+        rows = status_rows(self._effective_mcp_servers(), self.mcp)
         if not rows:
             out.append(tr("  Пока нет ни одного. Например:\n"), style="dim")
             out.append("  /mcp add fs npx -y @modelcontextprotocol/server-filesystem .\n"
@@ -986,9 +1224,12 @@ class AnixApp(App):
         chat = self.query_one("#chat", VerticalScroll)
         await chat.remove_children()
         self._pending_images.clear()
+        self._queued_prompts.clear()
         await self.query_one(AttachmentBar).set_images([])
+        self.query_one(TodoBar).set_items([])
         if self.agent:
             self.agent.ctx.read_files.clear()
+            self.agent.ctx.todos.clear()
             self.agent._always.clear()
 
     def action_new_session(self) -> None:
@@ -1071,6 +1312,7 @@ class AnixApp(App):
         self.push_screen(HelpScreen(self._commands()))
 
     async def on_unmount(self) -> None:
+        await self._browser.close()
         if self.mcp is not None:
             await self.mcp.close()
         if self._llm_client is not None:

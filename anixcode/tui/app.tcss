@@ -19,10 +19,82 @@ Screen {
 #mode.plan {
     background: $accent;
 }
+#mode.goal {
+    background: $warning;
+    color: $background;
+}
+#browser-chip {
+    width: auto;
+    margin-right: 1;
+    padding: 0 1;
+    background: $surface;
+    color: $text-muted;
+}
+#workspace {
+    height: 1fr;
+}
 #chat {
+    width: 1fr;
     height: 1fr;
     padding: 0 2 1 2;
     scrollbar-size-vertical: 1;
+}
+#browser-pane {
+    width: 48%;
+    max-width: 90;
+    min-width: 36;
+    height: 1fr;
+    border-left: thick $panel;
+    background: $surface;
+    padding: 0 1;
+}
+#browser-bar {
+    height: 3;
+    align-vertical: middle;
+}
+#browser-url {
+    width: 1fr;
+    margin: 0 1;
+}
+#browser-meta {
+    height: auto;
+    padding: 0 1;
+    color: $text-muted;
+}
+#browser-scroll {
+    height: 1fr;
+    padding: 1 1;
+}
+#browser-preview {
+    height: auto;
+    margin-bottom: 1;
+}
+#browser-body {
+    height: auto;
+}
+.btw-card {
+    height: auto;
+    margin: 1 0 0 2;
+    padding: 0 1;
+    border-left: dashed $accent;
+    background: $surface;
+}
+.btw-header {
+    height: 1;
+}
+.btw-title {
+    width: 1fr;
+}
+.btw-body {
+    padding: 0 0 0 1;
+    color: $text;
+}
+#todos {
+    height: auto;
+    margin: 0 1;
+    padding: 0 1;
+    background: $surface;
+    border-left: thick $primary;
 }
 #welcome {
     width: 100%;

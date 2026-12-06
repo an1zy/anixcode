@@ -1,6 +1,6 @@
 [project]
 name = "anixcode"
-version = "0.10.0"
+version = "0.11.0"
 description = "AI coding agent for the terminal. Bring your own API key."
 readme = "README.md"
 license = "MIT"
@@ -8,7 +8,11 @@ requires-python = ">=3.11"
 dependencies = ["textual>=1.0", "httpx>=0.27"]
 
 authors = [{ name = "an1zy" }]
-keywords = ["ai", "agent", "coding", "terminal", "tui", "llm", "deepseek", "openai"]
+keywords = [
+    "ai", "agent", "ai-agent", "coding-agent", "coding-assistant", "terminal", "tui", "cli",
+    "llm", "mcp", "model-context-protocol", "claude-code", "opencode", "deepseek", "openai",
+    "anthropic", "gemini", "ollama", "textual", "headless-browser", "developer-tools",
+]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
@@ -24,6 +28,7 @@ PyPI = "https://pypi.org/project/anixcode/"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.5"]
+browser = ["playwright>=1.45", "pillow>=10"]
 
 [project.scripts]
 anixcode = "anixcode.cli:main"

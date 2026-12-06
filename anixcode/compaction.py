@@ -13,8 +13,9 @@ from typing import Any
 # Rough context sizes by model name (first match wins). Override with settings.context_window.
 CONTEXT_HINTS: tuple[tuple[str, int], ...] = (
     ("gemini", 1_000_000), ("gpt-4.1", 1_000_000), ("gpt-5", 400_000), ("claude", 200_000), ("o3", 200_000),
-    ("o4", 200_000), ("gpt-4o", 128_000), ("deepseek", 128_000), ("qwen", 128_000), ("llama", 128_000),
-    ("mistral", 128_000), ("kimi", 128_000), ("glm", 128_000), ("grok", 128_000),
+    ("o4", 200_000), ("grok-4", 256_000), ("grok-3", 131_072), ("qwen3", 131_072), ("gpt-4o", 128_000),
+    ("deepseek", 128_000), ("qwen", 128_000), ("llama", 128_000), ("mistral", 128_000), ("kimi", 128_000),
+    ("glm", 128_000), ("grok", 128_000),
 )
 DEFAULT_WINDOW = 64_000
 COMPACT_AT = 0.8  # compact when the history reaches 80% of the window

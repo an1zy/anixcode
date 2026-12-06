@@ -43,6 +43,54 @@ def is_context_overflow(error: LLMError) -> bool:
 class Usage:
     prompt: int = 0
     completion: int = 0
+    cached: int = 0
+    cache_write: int = 0
+
+
+# Rough USD per 1M tokens: (model_substring, input_per_M, output_per_M, cached_per_M).
+_PRICING: tuple[tuple[str, float, float, float], ...] = (
+    ("claude-opus-4", 15.0, 75.0, 1.5),
+    ("claude-sonnet-4", 3.0, 15.0, 0.3),
+    ("claude-3-7-sonnet", 3.0, 15.0, 0.3),
+    ("claude-3-5-sonnet", 3.0, 15.0, 0.3),
+    ("claude-haiku-4", 1.0, 5.0, 0.1),
+    ("claude-3-5-haiku", 0.8, 4.0, 0.08),
+    ("deepseek-reasoner", 0.55, 2.19, 0.14),
+    ("deepseek", 0.27, 1.10, 0.07),
+    ("gpt-4.1-mini", 0.4, 1.6, 0.1),
+    ("gpt-4.1-nano", 0.1, 0.4, 0.025),
+    ("gpt-4.1", 2.0, 8.0, 0.5),
+    ("gpt-4o-mini", 0.15, 0.6, 0.075),
+    ("gpt-4o", 2.5, 10.0, 1.25),
+    ("gpt-5", 1.25, 10.0, 0.125),
+    ("o3-mini", 1.1, 4.4, 0.55),
+    ("o4-mini", 1.1, 4.4, 0.275),
+    ("o3", 2.0, 8.0, 0.5),
+    ("gemini-2.5-pro", 1.25, 10.0, 0.31),
+    ("gemini-2.5-flash", 0.15, 0.6, 0.0375),
+    ("gemini", 0.3, 2.5, 0.075),
+    ("grok-3-mini", 0.3, 0.5, 0.075),
+    ("grok", 3.0, 15.0, 0.75),
+)
+
+
+def estimate_cost(model: str, tokens_in: int, tokens_out: int, tokens_cached: int = 0) -> float | None:
+    """Rough USD estimate for the session, or None for unknown/local models."""
+    low = model.lower()
+    row = next((r for r in _PRICING if r[0] in low), None)
+    if row is None:
+        return None
+    _, pin, pout, pcached = row
+    uncached = max(0, tokens_in - tokens_cached)
+    return (uncached * pin + tokens_cached * pcached + tokens_out * pout) / 1_000_000
+
+
+def format_cost(cost: float | None) -> str:
+    if cost is None or cost <= 0:
+        return ""
+    if cost < 0.005:
+        return f"~${cost:.4f}"
+    return f"~${cost:.2f}"
 
 
 @dataclass
@@ -116,7 +164,13 @@ class ChatStreamParser:
             raise LLMError(tr('Провайдер вернул ошибку: {0}', msg), raw=str(msg))
         usage = obj.get("usage")
         if isinstance(usage, dict):
-            self._usage = Usage(int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0))
+            details = usage.get("prompt_tokens_details") or {}
+            cached = int(details.get("cached_tokens") or usage.get("prompt_cache_hit_tokens") or 0)
+            self._usage = Usage(
+                int(usage.get("prompt_tokens") or 0),
+                int(usage.get("completion_tokens") or 0),
+                cached=cached,
+            )
         events: list[TextDelta | ReasoningDelta] = []
         for choice in obj.get("choices") or []:
             if not isinstance(choice, dict):
@@ -184,11 +238,13 @@ def friendly_error(status: int, body: str, base_url: str) -> str:
 class LLMClient:
     """Talks to /chat/completions. Needs ``httpx``."""
 
-    def __init__(self, base_url: str, api_key: str = "", timeout: float = 300.0) -> None:
+    def __init__(self, base_url: str, api_key: str = "", timeout: float = 300.0,
+                 reasoning_effort: str = "") -> None:
         import httpx
 
         self._httpx = httpx
         self.base_url = base_url.rstrip("/") + "/"
+        self.reasoning_effort = reasoning_effort
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         headers["User-Agent"] = "anixcode"
         self._http = httpx.AsyncClient(
@@ -221,6 +277,8 @@ class LLMClient:
 
         body: dict[str, Any] = {"model": model, "messages": messages, "stream": True,
                                 "stream_options": {"include_usage": True}}
+        if self.reasoning_effort:
+            body["reasoning_effort"] = self.reasoning_effort
         if tools:
             body["tools"] = tools
         attempt = 0
@@ -234,6 +292,9 @@ class LLMClient:
                         text = (await r.aread()).decode("utf-8", errors="replace")
                         if r.status_code == 400 and "stream_options" in text and "stream_options" in body:
                             body.pop("stream_options")  # some servers don't know this option
+                            continue
+                        if r.status_code == 400 and "reasoning_effort" in text and "reasoning_effort" in body:
+                            body.pop("reasoning_effort")
                             continue
                         if r.status_code in RETRY_STATUSES and attempt < MAX_ATTEMPTS - 1:
                             retry = (retry_delay(attempt, r.headers.get("retry-after")),
@@ -261,3 +322,305 @@ class LLMClient:
                 continue
             yield parser.result()
             return
+
+
+# -- Native Anthropic Messages API with Prompt Caching ----------------------------
+
+def _openai_to_anthropic_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Convert OpenAI-format messages into (system_blocks, anthropic_messages) with ephemeral cache markers."""
+    system_parts: list[str] = []
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        role = m.get("role")
+        content = m.get("content")
+        if role == "system":
+            if isinstance(content, str) and content.strip():
+                system_parts.append(content)
+            continue
+        if role == "tool":
+            block = {
+                "type": "tool_result",
+                "tool_use_id": m.get("tool_call_id") or "",
+                "content": str(content or ""),
+            }
+            if out and out[-1]["role"] == "user" and isinstance(out[-1]["content"], list):
+                out[-1]["content"].append(block)
+            else:
+                out.append({"role": "user", "content": [block]})
+            continue
+        if role == "assistant":
+            blocks: list[dict[str, Any]] = []
+            if isinstance(content, str) and content:
+                blocks.append({"type": "text", "text": content})
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                raw_args = fn.get("arguments") or "{}"
+                try:
+                    parsed = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                    if not isinstance(parsed, dict):
+                        parsed = {}
+                except ValueError:
+                    parsed = {}
+                blocks.append({
+                    "type": "tool_use",
+                    "id": tc.get("id") or f"toolu_{uuid.uuid4().hex[:12]}",
+                    "name": fn.get("name") or "",
+                    "input": parsed,
+                })
+            if not blocks:
+                blocks.append({"type": "text", "text": ""})
+            if out and out[-1]["role"] == "assistant":
+                out[-1]["content"].extend(blocks)
+            else:
+                out.append({"role": "assistant", "content": blocks})
+            continue
+        # user message
+        ublocks: list[dict[str, Any]] = []
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "text":
+                    ublocks.append({"type": "text", "text": str(part.get("text", ""))})
+                elif part.get("type") == "image_url":
+                    url = str((part.get("image_url") or {}).get("url") or "")
+                    if url.startswith("data:") and ";base64," in url:
+                        header, b64 = url.split(";base64,", 1)
+                        media_type = header[5:] or "image/png"
+                        ublocks.append({
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": media_type, "data": b64},
+                        })
+        else:
+            ublocks.append({"type": "text", "text": str(content or "")})
+        if not ublocks:
+            ublocks.append({"type": "text", "text": ""})
+        if out and out[-1]["role"] == "user":
+            out[-1]["content"].extend(ublocks)
+        else:
+            out.append({"role": "user", "content": ublocks})
+
+    system_blocks: list[dict[str, Any]] = []
+    if system_parts:
+        system_blocks.append({
+            "type": "text",
+            "text": "\n\n".join(system_parts),
+            "cache_control": {"type": "ephemeral"},
+        })
+    # Add cache breakpoint on the latest user turn for multi-turn prompt caching
+    for msg in reversed(out):
+        if msg["role"] == "user" and isinstance(msg["content"], list) and msg["content"]:
+            msg["content"][-1] = {**msg["content"][-1], "cache_control": {"type": "ephemeral"}}
+            break
+    return system_blocks, out
+
+
+def _openai_to_anthropic_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    if not tools:
+        return []
+    out: list[dict[str, Any]] = []
+    for t in tools:
+        fn = t.get("function") or {}
+        out.append({
+            "name": fn.get("name", ""),
+            "description": fn.get("description", ""),
+            "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
+        })
+    if out:
+        out[-1]["cache_control"] = {"type": "ephemeral"}
+    return out
+
+
+class AnthropicStreamParser:
+    """Accumulates an Anthropic Messages API SSE stream (text, thinking, tool_use, cache usage)."""
+
+    def __init__(self) -> None:
+        self._text: list[str] = []
+        self._reasoning: list[str] = []
+        self._blocks: dict[int, dict[str, str]] = {}
+        self._finish: str | None = None
+        self._prompt = 0
+        self._completion = 0
+        self._cached = 0
+        self._cache_write = 0
+        self._has_usage = False
+
+    def feed_line(self, line: str) -> list[TextDelta | ReasoningDelta]:
+        line = line.strip()
+        if not line.startswith("data:"):
+            return []
+        payload = line[5:].strip()
+        if not payload or payload == "[DONE]":
+            return []
+        try:
+            obj = json.loads(payload)
+        except ValueError:
+            return []
+        if not isinstance(obj, dict):
+            return []
+        ev_type = obj.get("type")
+        if ev_type == "error":
+            err = obj.get("error") or {}
+            msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+            raise LLMError(tr('Провайдер вернул ошибку: {0}', msg), raw=msg)
+        if ev_type == "message_start":
+            usage = (obj.get("message") or {}).get("usage") or {}
+            if isinstance(usage, dict):
+                self._has_usage = True
+                self._prompt = int(usage.get("input_tokens") or 0)
+                self._cached = int(usage.get("cache_read_input_tokens") or 0)
+                self._cache_write = int(usage.get("cache_creation_input_tokens") or 0)
+                self._prompt += self._cached + self._cache_write
+        elif ev_type == "message_delta":
+            delta = obj.get("delta") or {}
+            if delta.get("stop_reason"):
+                self._finish = str(delta["stop_reason"])
+            usage = obj.get("usage") or {}
+            if isinstance(usage, dict) and usage.get("output_tokens") is not None:
+                self._has_usage = True
+                self._completion = int(usage.get("output_tokens") or 0)
+        elif ev_type == "content_block_start":
+            idx = int(obj.get("index", 0))
+            block = obj.get("content_block") or {}
+            if block.get("type") == "tool_use":
+                self._blocks[idx] = {
+                    "id": str(block.get("id") or f"toolu_{uuid.uuid4().hex[:12]}"),
+                    "name": str(block.get("name") or ""),
+                    "args": "",
+                }
+        elif ev_type == "content_block_delta":
+            idx = int(obj.get("index", 0))
+            delta = obj.get("delta") or {}
+            dtype = delta.get("type")
+            if dtype == "text_delta":
+                txt = delta.get("text")
+                if isinstance(txt, str) and txt:
+                    self._text.append(txt)
+                    return [TextDelta(txt)]
+            elif dtype == "thinking_delta":
+                txt = delta.get("thinking")
+                if isinstance(txt, str) and txt:
+                    self._reasoning.append(txt)
+                    return [ReasoningDelta(txt)]
+            elif dtype == "input_json_delta":
+                part = delta.get("partial_json")
+                if isinstance(part, str) and idx in self._blocks:
+                    self._blocks[idx]["args"] += part
+        return []
+
+    def result(self) -> Completion:
+        calls = [
+            ToolCall(slot["id"], slot["name"], slot["args"] or "{}")
+            for _, slot in sorted(self._blocks.items())
+            if slot["name"]
+        ]
+        usage = Usage(self._prompt, self._completion, self._cached, self._cache_write) if self._has_usage else None
+        return Completion("".join(self._text), "".join(self._reasoning), calls, self._finish, usage)
+
+
+class AnthropicClient:
+    """Native Anthropic Messages API client with automatic Prompt Caching and thinking support."""
+
+    def __init__(self, base_url: str, api_key: str = "", timeout: float = 300.0,
+                 reasoning_effort: str = "") -> None:
+        import httpx
+
+        self._httpx = httpx
+        self.base_url = base_url.rstrip("/") + "/"
+        self.reasoning_effort = reasoning_effort
+        headers = {
+            "anthropic-version": "2023-06-01",
+            "User-Agent": "anixcode",
+        }
+        if api_key:
+            headers["x-api-key"] = api_key
+        self._http = httpx.AsyncClient(
+            base_url=self.base_url, headers=headers,
+            timeout=httpx.Timeout(connect=15.0, read=timeout, write=60.0, pool=15.0),
+        )
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
+    async def list_models(self) -> list[str]:
+        try:
+            r = await self._http.get("models")
+        except self._httpx.HTTPError as e:
+            raise LLMError(tr('Не удаётся подключиться к {0}: {1}', self.base_url, e)) from e
+        if r.status_code >= 400:
+            raise LLMError(friendly_error(r.status_code, r.text, self.base_url))
+        try:
+            data = r.json().get("data", [])
+        except (ValueError, AttributeError):
+            return []
+        return sorted({m["id"] for m in data if isinstance(m, dict) and m.get("id")})
+
+    async def stream_chat(self, model: str, messages: list[dict[str, Any]],
+                          tools: list[dict[str, Any]] | None = None
+                          ) -> AsyncIterator[TextDelta | ReasoningDelta | Retrying | Completion]:
+        import asyncio
+
+        system_blocks, anth_messages = _openai_to_anthropic_messages(messages)
+        body: dict[str, Any] = {
+            "model": model,
+            "max_tokens": 8192,
+            "messages": anth_messages,
+            "stream": True,
+        }
+        if system_blocks:
+            body["system"] = system_blocks
+        anth_tools = _openai_to_anthropic_tools(tools)
+        if anth_tools:
+            body["tools"] = anth_tools
+        if self.reasoning_effort:
+            budget = {"low": 2048, "medium": 6144, "high": 12288}.get(self.reasoning_effort, 4096)
+            body["thinking"] = {"type": "enabled", "budget_tokens": budget}
+            body["max_tokens"] = max(body["max_tokens"], budget + 4096)
+        attempt = 0
+        while True:
+            parser = AnthropicStreamParser()
+            started = False
+            retry: tuple[float, str] | None = None
+            try:
+                async with self._http.stream("POST", "messages", json=body) as r:
+                    if r.status_code >= 400:
+                        text = (await r.aread()).decode("utf-8", errors="replace")
+                        if r.status_code == 400 and "thinking" in text and "thinking" in body:
+                            body.pop("thinking")
+                            body["max_tokens"] = 8192
+                            continue
+                        if r.status_code in RETRY_STATUSES and attempt < MAX_ATTEMPTS - 1:
+                            retry = (retry_delay(attempt, r.headers.get("retry-after")),
+                                     tr("лимит запросов") if r.status_code == 429 else tr('ошибка сервера {0}', r.status_code))
+                        else:
+                            raise LLMError(friendly_error(r.status_code, text, self.base_url), r.status_code, text)
+                    else:
+                        async for line in r.aiter_lines():
+                            for event in parser.feed_line(line):
+                                started = True
+                                yield event
+            except self._httpx.HTTPError as e:
+                timeout = isinstance(e, self._httpx.TimeoutException)
+                if started:
+                    raise LLMError(tr("Соединение оборвалось посреди ответа. Напишите «продолжай».")) from e
+                if attempt >= MAX_ATTEMPTS - 1:
+                    raise LLMError(tr("Провайдер слишком долго не отвечает (таймаут).") if timeout
+                                   else tr('Не удаётся подключиться к {0}: {1}', self.base_url, e)) from e
+                retry = (retry_delay(attempt), tr("таймаут") if timeout else tr("нет соединения"))
+            if retry is not None:
+                delay, reason = retry
+                attempt += 1
+                yield Retrying(attempt, MAX_ATTEMPTS - 1, delay, reason)
+                await asyncio.sleep(delay)
+                continue
+            yield parser.result()
+            return
+
+
+def make_client(base_url: str, api_key: str = "", provider: str = "",
+                reasoning_effort: str = "") -> LLMClient | AnthropicClient:
+    """Create the right client: native Anthropic (with prompt caching) for api.anthropic.com, else OpenAI-compatible."""
+    low = base_url.lower()
+    if (provider == "anthropic" and "anthropic.com" in low) or ("api.anthropic.com" in low and "/openai" not in low):
+        return AnthropicClient(base_url, api_key, reasoning_effort=reasoning_effort)
+    return LLMClient(base_url, api_key, reasoning_effort=reasoning_effort)

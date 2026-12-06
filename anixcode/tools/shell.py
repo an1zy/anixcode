@@ -73,10 +73,29 @@ class BashTool(Tool):
         except OSError as e:
             raise ToolError(f"Could not start the shell: {e}") from None
         try:
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            chunks: list[bytes] = []
+            deadline = asyncio.get_running_loop().time() + timeout
+            assert proc.stdout is not None
+            while True:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+                chunk = await asyncio.wait_for(proc.stdout.read(2048), timeout=remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                if ctx.on_output is not None:
+                    ctx.on_output(chunk.decode("utf-8", errors="replace").replace("\r\n", "\n"))
+            remaining = max(0.1, deadline - asyncio.get_running_loop().time())
+            await asyncio.wait_for(proc.wait(), timeout=remaining)
+            out = b"".join(chunks)
         except asyncio.TimeoutError:
             await _kill(proc)
-            return ToolResult(f"Command timed out after {timeout}s and was stopped.", title=f"⏱ {timeout}s", error=True)
+            partial = truncate(b"".join(chunks).decode("utf-8", errors="replace").replace("\r\n", "\n")) if chunks else ""
+            msg = f"Command timed out after {timeout}s and was stopped."
+            if partial.strip():
+                msg = partial.rstrip() + f"\n\n[{msg}]"
+            return ToolResult(msg, title=f"⏱ {timeout}s", error=True)
         except asyncio.CancelledError:
             await _kill(proc)
             raise

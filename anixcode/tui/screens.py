@@ -18,7 +18,7 @@ from textual.widgets import (
 )
 
 from .. import projects, providers
-from ..llm import LLMClient, LLMError
+from ..llm import LLMClient, LLMError, make_client
 from ..settings import Credentials, Settings, mask, save_auth, save_settings
 from ..tools.base import IGNORE_DIRS
 
@@ -208,7 +208,7 @@ class SetupScreen(ModalScreen[bool]):
         error = self.query_one("#setup-error", Static)
         error.update(tr("Загружаю список моделей…"))
         base_url = self.query_one("#base-url", Input).value.strip()
-        client = LLMClient(base_url, self._current_key(), timeout=30)
+        client = make_client(base_url, self._current_key(), provider=self.provider_id)
         try:
             models = await client.list_models()
         except LLMError as e:

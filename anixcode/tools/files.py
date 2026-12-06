@@ -105,11 +105,107 @@ class WriteTool(Tool):
                           diff=diff, added=added, removed=removed)
 
 
+def _fuzzy_find_span(text: str, old_s: str) -> tuple[int, int, str] | None:
+    """Safe fallback when exact old_string misses by trailing spaces or uniform indentation.
+
+    Returns (start_idx, end_idx, matched_substring) ONLY if the fuzzy match is strictly unique.
+    """
+    old_lines = old_s.splitlines()
+    if not old_lines:
+        return None
+    file_lines = text.splitlines(keepends=True)
+    n = len(old_lines)
+    if n > len(file_lines):
+        return None
+
+    # Pass 1: ignore trailing whitespace per line
+    norm_old = [ln.rstrip() for ln in old_lines]
+    hits: list[int] = []
+    for i in range(len(file_lines) - n + 1):
+        if all(file_lines[i + j].rstrip("\r\n").rstrip() == norm_old[j] for j in range(n)):
+            hits.append(i)
+    if len(hits) == 1:
+        idx = hits[0]
+        start = sum(len(x) for x in file_lines[:idx])
+        chunk = "".join(file_lines[idx:idx + n])
+        # Preserve trailing newline match consistency
+        if not old_s.endswith(("\n", "\r")) and chunk.endswith("\r\n"):
+            chunk = chunk[:-2]
+        elif not old_s.endswith(("\n", "\r")) and chunk.endswith("\n"):
+            chunk = chunk[:-1]
+        return start, start + len(chunk), chunk
+    if len(hits) > 1:
+        return None
+
+    # Pass 2: ignore leading/trailing whitespace (only for multi-line or non-trivial blocks)
+    strip_old = [ln.strip() for ln in old_lines]
+    if n < 2 and len(strip_old[0]) < 12:
+        return None
+    hits = []
+    for i in range(len(file_lines) - n + 1):
+        if all(file_lines[i + j].strip() == strip_old[j] for j in range(n)):
+            hits.append(i)
+    if len(hits) != 1:
+        return None
+    idx = hits[0]
+    start = sum(len(x) for x in file_lines[:idx])
+    chunk = "".join(file_lines[idx:idx + n])
+    if not old_s.endswith(("\n", "\r")) and chunk.endswith("\r\n"):
+        chunk = chunk[:-2]
+    elif not old_s.endswith(("\n", "\r")) and chunk.endswith("\n"):
+        chunk = chunk[:-1]
+    return start, start + len(chunk), chunk
+
+
+def _reindent_like(matched: str, old_s: str, new_s: str) -> str:
+    """Adjust new_s indentation by the uniform indent delta between matched and old_s."""
+    m_lines = matched.splitlines()
+    o_lines = old_s.splitlines()
+    if not m_lines or not o_lines:
+        return new_s
+    # Find first non-empty line in both to compute indent prefix delta
+    m_indent = next((ln[:len(ln) - len(ln.lstrip())] for ln in m_lines if ln.strip()), "")
+    o_indent = next((ln[:len(ln) - len(ln.lstrip())] for ln in o_lines if ln.strip()), "")
+    if m_indent == o_indent:
+        return new_s
+    out: list[str] = []
+    for ln in new_s.splitlines(keepends=True):
+        if not ln.strip():
+            out.append(ln)
+        elif o_indent and ln.startswith(o_indent):
+            out.append(m_indent + ln[len(o_indent):])
+        else:
+            out.append(m_indent + ln.lstrip(" \t") if not o_indent else ln)
+    return "".join(out)
+
+
+def _apply_single_edit(text: str, old_s: str, new_s: str, replace_all: bool = False) -> str:
+    if old_s == new_s:
+        raise ToolError("old_string and new_string are identical.")
+    if old_s not in text and "\r\n" in text:  # model wrote \n, file uses CRLF
+        old_s, new_s = old_s.replace("\n", "\r\n"), new_s.replace("\n", "\r\n")
+    count = text.count(old_s)
+    if count == 0:
+        if not replace_all:
+            fuzzy = _fuzzy_find_span(text, old_s)
+            if fuzzy is not None:
+                start, end, matched = fuzzy
+                adjusted = _reindent_like(matched, old_s, new_s)
+                if "\r\n" in matched and "\r\n" not in adjusted:
+                    adjusted = adjusted.replace("\n", "\r\n")
+                return text[:start] + adjusted + text[end:]
+        raise ToolError("old_string was not found. Re-read the file and copy the text exactly.")
+    if count > 1 and not replace_all:
+        raise ToolError(f"old_string was found {count} times. Add surrounding lines to make it unique "
+                        "or set replace_all=true.")
+    return text.replace(old_s, new_s) if replace_all else text.replace(old_s, new_s, 1)
+
+
 class EditTool(Tool):
     name = "edit"
     kind = "edit"
     description = (
-        "Replace an exact piece of text in a file. old_string must match the file exactly (including "
+        "Replace an exact piece of text in a file. old_string must match the file (including "
         "indentation) and be unique; include a few surrounding lines to make it unique, or set "
         "replace_all to change every occurrence. Read the file first."
     )
@@ -126,19 +222,9 @@ class EditTool(Tool):
     def _plan(self, args: dict[str, Any], ctx: ToolContext) -> tuple[Path, str, str]:
         p = ctx.resolve(require(args, "path"), must_exist=True)
         old_s, new_s = require(args, "old_string"), require(args, "new_string")
-        if old_s == new_s:
-            raise ToolError("old_string and new_string are identical.")
         ctx.check_fresh(p)
         text = read_text(p)
-        if old_s not in text and "\r\n" in text:  # model wrote \n, file uses CRLF
-            old_s, new_s = old_s.replace("\n", "\r\n"), new_s.replace("\n", "\r\n")
-        count = text.count(old_s)
-        if count == 0:
-            raise ToolError("old_string was not found. Re-read the file and copy the text exactly.")
-        if count > 1 and not args.get("replace_all"):
-            raise ToolError(f"old_string was found {count} times. Add surrounding lines to make it unique "
-                            "or set replace_all=true.")
-        new_text = text.replace(old_s, new_s) if args.get("replace_all") else text.replace(old_s, new_s, 1)
+        new_text = _apply_single_edit(text, old_s, new_s, bool(args.get("replace_all")))
         return p, text, new_text
 
     def preview(self, args: dict[str, Any], ctx: ToolContext) -> str | None:
@@ -156,6 +242,70 @@ class EditTool(Tool):
         diff, added, removed = make_diff(old, new, ctx.rel(p))
         return ToolResult(f"Edited {ctx.rel(p)} (+{added} -{removed}).", title=ctx.rel(p), diff=diff,
                           added=added, removed=removed)
+
+
+class MultiEditTool(Tool):
+    name = "multi_edit"
+    kind = "edit"
+    description = (
+        "Apply multiple ordered text replacements to one file atomically (all succeed or nothing is written). "
+        "Prefer this over calling edit several times on the same file. Read the file first."
+    )
+    parameters = {"type": "object", "properties": {
+        "path": {"type": "string"},
+        "edits": {
+            "type": "array",
+            "description": "Ordered list of replacements to apply",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "old_string": {"type": "string"},
+                    "new_string": {"type": "string"},
+                    "replace_all": {"type": "boolean"},
+                },
+                "required": ["old_string", "new_string"],
+            },
+        },
+    }, "required": ["path", "edits"]}
+
+    def title(self, args: dict[str, Any]) -> str:
+        n = len(args.get("edits") or []) if isinstance(args.get("edits"), list) else 0
+        return f"multi_edit {args.get('path', '')} ({n})"
+
+    def _plan(self, args: dict[str, Any], ctx: ToolContext) -> tuple[Path, str, str, int]:
+        p = ctx.resolve(require(args, "path"), must_exist=True)
+        edits = args.get("edits")
+        if not isinstance(edits, list) or not edits:
+            raise ToolError("Parameter 'edits' must be a non-empty list.")
+        ctx.check_fresh(p)
+        old = read_text(p)
+        cur = old
+        for i, item in enumerate(edits, 1):
+            if not isinstance(item, dict):
+                raise ToolError(f"Edit #{i} must be an object.")
+            old_s = require(item, "old_string")
+            new_s = require(item, "new_string")
+            try:
+                cur = _apply_single_edit(cur, old_s, new_s, bool(item.get("replace_all")))
+            except ToolError as e:
+                raise ToolError(f"Edit #{i} failed: {e}") from None
+        return p, old, cur, len(edits)
+
+    def preview(self, args: dict[str, Any], ctx: ToolContext) -> str | None:
+        try:
+            p, old, new, _ = self._plan(args, ctx)
+        except ToolError:
+            return None
+        return make_diff(old, new, ctx.rel(p))[0]
+
+    def run_sync(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        p, old, new, count = self._plan(args, ctx)
+        ctx.about_to_write(p)
+        p.write_text(new, encoding="utf-8", newline="")
+        ctx.mark_read(p)
+        diff, added, removed = make_diff(old, new, ctx.rel(p))
+        return ToolResult(f"Applied {count} edits to {ctx.rel(p)} (+{added} -{removed}).",
+                          title=ctx.rel(p), diff=diff, added=added, removed=removed)
 
 
 class LsTool(Tool):
@@ -246,4 +396,4 @@ class GlobTool(Tool):
         return ToolResult(out, title=tr('{0} файлов', len(found)) + (tr(" · стоп по времени") if timed_out else ""))
 
 
-__all__ = ["ReadTool", "WriteTool", "EditTool", "LsTool", "GlobTool", "walk_files"]
+__all__ = ["ReadTool", "WriteTool", "EditTool", "MultiEditTool", "LsTool", "GlobTool", "walk_files"]

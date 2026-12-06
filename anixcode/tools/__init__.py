@@ -2,11 +2,17 @@
 from __future__ import annotations
 
 from .base import Tool, ToolContext, ToolError, ToolResult
-from .files import EditTool, GlobTool, LsTool, ReadTool, WriteTool
+from .browser import BrowserTool
+from .files import EditTool, GlobTool, LsTool, MultiEditTool, ReadTool, WriteTool
 from .search import GrepTool
 from .shell import BashTool, shell_name
+from .todo import TodoTool
+from .web import WebFetchTool
 
-ALL_TOOLS: tuple[type[Tool], ...] = (ReadTool, LsTool, GlobTool, GrepTool, EditTool, WriteTool, BashTool)
+ALL_TOOLS: tuple[type[Tool], ...] = (
+    ReadTool, LsTool, GlobTool, GrepTool, EditTool, MultiEditTool, WriteTool, BashTool,
+    TodoTool, WebFetchTool, BrowserTool,
+)
 
 __all__ = ["Tool", "ToolContext", "ToolError", "ToolResult", "ALL_TOOLS", "default_tools", "shell_name"]
 

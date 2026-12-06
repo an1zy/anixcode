@@ -89,6 +89,10 @@ class ToolContext:
     root: Path
     read_files: dict[Path, float] = field(default_factory=dict)  # path -> mtime when last read
     before_write: Callable[[Path], None] | None = None  # snapshot hook used by /undo
+    on_output: Callable[[str], None] | None = None  # live output chunk callback (e.g. bash streaming)
+    todos: list[dict[str, str]] = field(default_factory=list)
+    on_todos: Callable[[list[dict[str, str]]], None] | None = None
+    browser: Any = None  # lazy HeadlessBrowser instance shared within session
 
     def about_to_write(self, p: Path) -> None:
         if self.before_write is not None:
