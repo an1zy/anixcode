@@ -184,33 +184,96 @@ Notice {
 }
 #composer {
     height: auto;
-    padding: 0 1;
+    padding: 0 2 1 2;
+    align-horizontal: center;
+}
+#todos, #activity, #permission, #attachments, #mentions {
+    width: 100%;
+    max-width: 108;
+}
+#prompt-box {
+    width: 100%;
+    max-width: 108;
+    height: auto;
+    background: $surface;
+    border-left: thick $primary;
+    padding: 1 2 1 2;
+}
+#prompt-box.plan {
+    border-left: thick $accent;
+}
+#prompt-box.goal {
+    border-left: thick $warning;
 }
 PromptInput {
+    width: 100%;
     height: auto;
-    min-height: 3;
-    max-height: 12;
-    border: round $panel;
-    background: $surface;
+    min-height: 2;
+    max-height: 10;
+    border: none;
+    padding: 0;
+    background: transparent;
 }
 PromptInput:focus {
-    border: round $primary;
+    border: none;
+}
+#prompt-meta {
+    height: 1;
+    margin-top: 1;
+    width: 100%;
+}
+#prompt-mode {
+    width: auto;
+    margin-left: 0;
+    color: $primary;
+    text-style: bold;
+}
+#prompt-mode.plan {
+    color: $accent;
+}
+#prompt-mode.goal {
+    color: $warning;
+}
+#meta-sep {
+    width: auto;
+    color: $text-muted;
+}
+#status-model {
+    width: 1fr;
+    margin-left: 0;
+}
+#status-usage {
+    width: auto;
 }
 #activity {
     height: 1;
     padding: 0 1;
 }
 #statusbar {
+    width: 100%;
+    max-width: 108;
     height: 1;
-    padding: 0 2;
-    background: $background;
+    margin-top: 1;
+    padding: 0 1;
+    background: transparent;
     color: $text-muted;
 }
-#status-model {
+#status-path {
     width: 1fr;
+    margin-left: 0;
+    text-style: none;
 }
-#status-usage {
+#status-path:hover {
+    text-style: underline;
+}
+#status-hints {
     width: auto;
+    margin-right: 2;
+}
+#status-access {
+    width: auto;
+    margin-left: 0;
+    text-style: none;
 }
 ModalScreen {
     align: center middle;
@@ -389,8 +452,4 @@ AttachmentBar {
 }
 ToolCard.pending .tool-header {
     color: $warning;
-}
-#status-access {
-    width: auto;
-    margin-left: 3;
 }

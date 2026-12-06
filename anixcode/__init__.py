@@ -1,3 +1,3 @@
 """ANIX Code: an AI coding agent for your terminal. Bring your own API key."""
 
-__version__ = "0.12.6"
+__version__ = "0.13.0"

@@ -1,6 +1,6 @@
 [project]
 name = "anixcode"
-version = "0.12.6"
+version = "0.13.0"
 description = "AI coding agent for the terminal. Bring your own API key."
 readme = "README.md"
 license = "MIT"

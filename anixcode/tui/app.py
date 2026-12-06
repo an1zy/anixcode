@@ -117,11 +117,17 @@ class AnixApp(App):
             yield PermissionBar(self._resolve_permission, id="permission")
             yield AttachmentBar(self._remove_image, id="attachments")
             yield MentionList(id="mentions")
-            yield PromptInput(id="prompt")
-        with Horizontal(id="statusbar"):
-            yield Chip("", self.action_model, id="status-model")
-            yield Static(id="status-usage")
-            yield Chip("", self.action_toggle_access, id="status-access")
+            with Vertical(id="prompt-box"):
+                yield PromptInput(id="prompt")
+                with Horizontal(id="prompt-meta"):
+                    yield Chip("Build", self.action_toggle_mode, id="prompt-mode")
+                    yield Static(" · ", id="meta-sep")
+                    yield Chip("", self.action_model, id="status-model")
+                    yield Static(id="status-usage")
+            with Horizontal(id="statusbar"):
+                yield Chip("", self.action_projects, id="status-path")
+                yield Static(id="status-hints")
+                yield Chip("", self.action_toggle_access, id="status-access")
 
     def _welcome(self) -> Static:
         return AnimatedLogo(Text(), animate=self.settings.animations, id="welcome")
@@ -248,6 +254,16 @@ class AnixApp(App):
         if self.settings.full_access and self._pending is not None:
             self._resolve_permission("once")
 
+    def _git_branch(self) -> str:
+        head = self.project_root / ".git" / "HEAD"
+        try:
+            ref = head.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return ""
+        if ref.startswith("ref: refs/heads/"):
+            return ref[16:]
+        return ref[:7] if ref else ""
+
     def _refresh_bars(self) -> None:
         self._pulse_brand(force=True)
         mode = self.agent.mode if self.agent else self._agent_mode
@@ -256,30 +272,60 @@ class AnixApp(App):
         badge.update("GOAL" if goal_on else ("PLAN" if mode == "plan" else "BUILD"))
         badge.set_class(mode == "plan" and not goal_on, "plan")
         badge.set_class(goal_on, "goal")
+
+        pbox = self.query_one("#prompt-box", Vertical)
+        pbox.set_class(mode == "plan" and not goal_on, "plan")
+        pbox.set_class(goal_on, "goal")
+        pmode = self.query_one("#prompt-mode", Chip)
+        pmode.update("Goal" if goal_on else ("Plan" if mode == "plan" else "Build"))
+        pmode.set_class(mode == "plan" and not goal_on, "plan")
+        pmode.set_class(goal_on, "goal")
+
         if self.settings.ready:
+            pname = providers.get(self.settings.provider, self.settings).name
             model = Text(self.settings.model, style="bold")
             if self.settings.reasoning_effort:
-                model.append(f" · {self.settings.reasoning_effort}", style="dim")
+                model.append(f" ({self.settings.reasoning_effort})", style="dim")
+            model.append(f"  {pname}", style="dim")
         else:
             model = Text(tr("модель не подключена · ctrl+o"), style="dim")
+
         s = self.session
-        usage = Text(f"↑{_tokens(s.tokens_in)} ↓{_tokens(s.tokens_out)}", style="dim")
-        if s.tokens_cached:
-            usage.append(f" · cache {_tokens(s.tokens_cached)}", style="green dim")
-        cost_str = format_cost(estimate_cost(self.settings.model, s.tokens_in, s.tokens_out, s.tokens_cached))
-        if cost_str:
-            usage.append(f" {cost_str}", style="dim")
+        usage = Text()
+        if s.tokens_in or s.tokens_out:
+            usage.append(f"↑{_tokens(s.tokens_in)} ↓{_tokens(s.tokens_out)}", style="dim")
+            if s.tokens_cached:
+                usage.append(f" · cache {_tokens(s.tokens_cached)}", style="green dim")
+            cost_str = format_cost(estimate_cost(self.settings.model, s.tokens_in, s.tokens_out, s.tokens_cached))
+            if cost_str:
+                usage.append(f" {cost_str}", style="dim")
         if self.agent and s.messages:
             pct = int(self.agent.context_usage(s) * 100)
-            usage.append(tr("   контекст "), style="dim")
+            if usage.plain:
+                usage.append("  ", style="dim")
             usage.append(f"{pct}%", style="bold red" if pct >= 80 else "bold yellow" if pct >= 60 else "dim")
+
         self.query_one("#status-model", Chip).update(model)
         self.query_one("#status-usage", Static).update(usage)
+
+        branch = self._git_branch()
+        path_label = self._short_root() + (f":{branch}" if branch else "")
+        self.query_one("#status-path", Chip).update(Text(path_label, style="dim"))
+
+        hints = Text()
+        hints.append("tab ", style="bold")
+        hints.append(tr("режим   "), style="dim")
+        hints.append("ctrl+p ", style="bold")
+        hints.append(tr("проект   "), style="dim")
+        hints.append("f1 ", style="bold")
+        hints.append(tr("помощь"), style="dim")
+        self.query_one("#status-hints", Static).update(hints)
+
         access = self.query_one("#status-access", Chip)
         if self.settings.full_access:
-            access.update(Text(tr("🔓 полный доступ"), style="bold yellow"))
+            access.update(Text.assemble(("f2 ", "bold yellow"), (tr("полный доступ"), "yellow")))
         else:
-            access.update(Text(tr("🔒 спрашивать"), style="dim"))
+            access.update(Text.assemble(("f2 ", "bold"), (tr("спрашивать"), "dim")))
 
     def _pulse_brand(self, force: bool = False) -> None:
         """Header diamond: theme color at rest, flowing gradient while the agent works."""

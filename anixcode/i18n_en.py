@@ -541,4 +541,9 @@ EN: dict[str, str] = {
         'Server returned no list — type a model name and press Enter.',
     'быстро переключить модель текущего провайдера': 'quickly switch model for the current provider',
     'подключить провайдера и API-ключ': 'connect a provider and API key',
+    # v0.13.0: OpenCode-style input card
+    'помощь': 'help',
+    'проект   ': 'project   ',
+    'режим   ': 'mode   ',
+    'спрашивать': 'ask',
 }
