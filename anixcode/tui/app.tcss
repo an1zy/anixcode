@@ -23,12 +23,103 @@ Screen {
     background: $warning;
     color: $background;
 }
-#browser-chip {
+#browser-chip, #menu-chip {
     width: auto;
     margin-right: 1;
     padding: 0 1;
     background: $surface;
     color: $text-muted;
+}
+#browser-chip:hover, #menu-chip:hover, #mode:hover {
+    text-style: bold reverse;
+}
+#welcome-panel {
+    width: 100%;
+    height: auto;
+    align-horizontal: center;
+}
+#welcome-box {
+    width: 96;
+    max-width: 96%;
+    height: auto;
+    margin: 0 0 1 0;
+    padding: 1 2;
+    background: $surface;
+    border: round $panel;
+}
+.welcome-section {
+    color: $text-muted;
+    margin-top: 1;
+}
+.welcome-row {
+    height: auto;
+    margin: 0 0 1 0;
+}
+.chip.step.done {
+    background: $success 20%;
+    color: $success;
+    margin-left: 0;
+    margin-right: 1;
+}
+.chip.step.pending {
+    background: $warning 25%;
+    color: $warning;
+    margin-left: 0;
+    margin-right: 1;
+}
+.chip.starter {
+    background: $panel;
+    color: $text;
+    margin-left: 0;
+    margin-right: 1;
+}
+.chip.starter:hover {
+    background: $primary;
+    color: $background;
+}
+#quick-bar {
+    height: 1;
+    padding: 0 1;
+    margin-bottom: 0;
+}
+.chip.quick {
+    background: transparent;
+    color: $text-muted;
+    text-style: none;
+    margin-left: 0;
+    margin-right: 1;
+}
+.chip.quick:hover {
+    background: $panel;
+    color: $text;
+    text-style: bold;
+}
+.chip.always {
+    background: $primary 25%;
+    color: $primary;
+}
+#browser-links {
+    display: none;
+    height: 1;
+    padding: 0 1;
+}
+.setup-guide {
+    padding: 0 1;
+    margin-bottom: 1;
+    border-left: thick $primary;
+    background: $panel;
+    color: $text;
+}
+#advanced-box {
+    height: auto;
+}
+#menu-list {
+    height: auto;
+    max-height: 18;
+    margin: 1 0;
+}
+#status-model:hover {
+    text-style: bold underline;
 }
 #workspace {
     height: 1fr;

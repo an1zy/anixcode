@@ -94,7 +94,7 @@ class ProviderEditScreen(ModalScreen[dict | None]):
 
 
 class SetupScreen(ModalScreen[bool]):
-    """Pick a provider, paste a key, choose a model."""
+    """Beginner-friendly 3-step setup wizard: pick provider, paste key, save (model pre-filled)."""
 
     BINDINGS = [("escape", "cancel", tr("Отмена"))]
 
@@ -104,6 +104,7 @@ class SetupScreen(ModalScreen[bool]):
         self.auth = auth
         self.base = base
         self._model_ids: list[str] = []
+        self._show_advanced = False
 
     def _options(self) -> list[tuple[str, str]]:
         return [(("★ " if p.is_user else "") + p.name, p.id) for p in providers.all_providers(self.settings)]
@@ -112,25 +113,33 @@ class SetupScreen(ModalScreen[bool]):
         ids = {p.id for p in providers.all_providers(self.settings)}
         current = self.settings.provider if self.settings.provider in ids else "deepseek"
         with Vertical(id="dialog"):
-            yield Label(tr("Подключение модели"), classes="dialog-title")
-            yield Label(tr("Провайдер"))
+            yield Label(tr("Подключение ИИ-модели"), classes="dialog-title")
+            yield Static(
+                tr("Шаг 1: выберите провайдера  →  Шаг 2: вставьте ключ (если нужен)  →  Шаг 3: нажмите «Сохранить»."),
+                classes="setup-guide",
+            )
+            yield Label(tr("1. Провайдер"))
             with Horizontal(id="provider-row"):
                 yield Select(self._options(), value=current, allow_blank=False, id="provider")
                 yield Button(tr("＋ Свой"), id="add-provider")
                 yield Button(tr("Удалить"), id="del-provider", variant="error")
-            yield Label(tr("API-ключ"))
+            yield Static(id="provider-hint", classes="hint")
+            yield Label(tr("2. API-ключ"), id="key-label")
             yield Input(password=True, id="key")
             yield Static(id="key-hint", classes="hint")
-            yield Label(tr("Адрес сервера"))
-            yield Input(id="base-url")
-            yield Label(tr("Модель"))
+            yield Label(tr("3. Модель (уже выбрана рекомендуемая)"))
             with Horizontal(id="model-row"):
                 yield Input(id="model", placeholder=tr("название модели"))
                 yield Button(tr("Список моделей"), id="fetch")
             yield OptionList(id="models")
+            with Vertical(id="advanced-box"):
+                yield Label(tr("Адрес сервера (обычно менять не нужно)"))
+                yield Input(id="base-url")
             yield Static(id="setup-error", classes="error")
             with Horizontal(classes="buttons"):
-                yield Button(tr("Сохранить"), id="save", variant="primary")
+                yield Button(tr("Сохранить и начать"), id="save", variant="primary")
+                yield Button(tr("Проверить связь"), id="test-conn")
+                yield Button(tr("Адрес сервера"), id="toggle-adv")
                 yield Button(tr("Отмена"), id="cancel")
 
     def on_mount(self) -> None:
@@ -147,10 +156,15 @@ class SetupScreen(ModalScreen[bool]):
     def _fill(self, pid: str) -> None:
         p = providers.get(pid, self.settings)
         cred = self.auth.get(pid, Credentials())
+        self.query_one("#provider-hint", Static).update(p.hint or "")
         key = self.query_one("#key", Input)
         key.value = ""
-        key.placeholder = tr('сохранён: {0}', mask(cred.api_key)) if cred.api_key else ("sk-…" if p.needs_key else tr("не обязателен"))
-        hint = tr('Где взять ключ: {0}', p.key_url) if p.key_url else (tr("Ключ не нужен") if not p.needs_key else "")
+        key.placeholder = tr('сохранён: {0}', mask(cred.api_key)) if cred.api_key else (
+            tr("вставьте ваш API-ключ (sk-…)") if p.needs_key else tr("не обязателен для локальной модели")
+        )
+        hint = tr('Где взять ключ бесплатно/в кабинете: {0}', p.key_url) if p.key_url else (
+            tr("Ключ не нужен — работает локально на вашем компьютере") if not p.needs_key else ""
+        )
         self.query_one("#key-hint", Static).update(hint)
         self.query_one("#base-url", Input).value = cred.base_url or p.base_url
         model = self.settings.model if self.settings.provider == pid else p.default_model
@@ -158,6 +172,37 @@ class SetupScreen(ModalScreen[bool]):
         self.query_one("#models", OptionList).remove_class("visible")
         self.query_one("#setup-error", Static).update("")
         self.query_one("#del-provider", Button).display = p.is_user
+        # Hide technical server URL for standard providers unless custom/overridden/toggled
+        need_url = pid == "custom" or p.is_user or bool(cred.base_url) or self._show_advanced
+        self.query_one("#advanced-box", Vertical).display = need_url
+
+    @on(Button.Pressed, "#toggle-adv")
+    def _toggle_advanced(self) -> None:
+        self._show_advanced = not self._show_advanced
+        self.query_one("#advanced-box", Vertical).display = self._show_advanced
+
+    @on(Button.Pressed, "#test-conn")
+    def _test_conn_pressed(self) -> None:
+        self.test_connection()
+
+    @work(exclusive=True, group="setup-test")
+    async def test_connection(self) -> None:
+        status = self.query_one("#setup-error", Static)
+        base_url = self.query_one("#base-url", Input).value.strip()
+        if not base_url.startswith(("http://", "https://")):
+            status.update(Text(tr("Укажите адрес сервера, начиная с http:// или https://"), style="red"))
+            return
+        status.update(Text(tr("Проверяю подключение…"), style="yellow"))
+        client = make_client(base_url, self._current_key(), provider=self.provider_id)
+        try:
+            models = await client.list_models()
+        except LLMError as e:
+            status.update(Text(str(e), style="red"))
+            return
+        finally:
+            await client.aclose()
+        status.update(Text(tr("✓ Подключение работает! Найдено моделей: {0}. Можно нажимать «Сохранить и начать».", len(models)),
+                           style="green"))
 
     def _reload_options(self, select_id: str) -> None:
         select = self.query_one("#provider", Select)
@@ -401,6 +446,77 @@ class HelpScreen(ModalScreen[None]):
         with VerticalScroll(id="dialog"):
             yield Markdown(HELP + tr("\n## Команды\n\n") + table + "\n\n" + CUSTOM_HELP)
             yield Label(tr("Esc — закрыть"), classes="hint")
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class QuickMenuScreen(ModalScreen[str | None]):
+    """Beginner-friendly visual command & action menu (Ctrl+K or ☰ Menu button)."""
+
+    BINDINGS = [("escape", "close", tr("Закрыть"))]
+
+    def __init__(self, items: list[tuple[str, str, str, str]]) -> None:
+        """items: list of (action_key, icon_title, description, shortcut)."""
+        super().__init__()
+        self._all_items = items
+        self._filtered = list(items)
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dialog"):
+            yield Label(tr("☰ Быстрое меню действий"), classes="dialog-title")
+            yield Input(placeholder=tr("Поиск действия (например: браузер, цель, тест, тема, откат)…"), id="menu-search")
+            yield OptionList(id="menu-list")
+            yield Label(tr("↑↓ или клик — выбрать · Enter — выполнить · Esc — закрыть"), classes="hint")
+
+    def on_mount(self) -> None:
+        self._render_list("")
+        self.query_one("#menu-search", Input).focus()
+
+    def _render_list(self, query: str) -> None:
+        q = query.strip().lower()
+        self._filtered = [
+            it for it in self._all_items
+            if not q or q in it[0].lower() or q in it[1].lower() or q in it[2].lower()
+        ]
+        box = self.query_one("#menu-list", OptionList)
+        box.clear_options()
+        for _key, title, desc, shortcut in self._filtered:
+            row = Text()
+            row.append(f"{title:<30}", style="bold")
+            row.append(f" {desc}", style="dim")
+            if shortcut:
+                row.append(f"  [{shortcut}]", style="italic")
+            box.add_option(row)
+        if self._filtered:
+            box.highlighted = 0
+
+    @on(Input.Changed, "#menu-search")
+    def _search_changed(self, event: Input.Changed) -> None:
+        self._render_list(event.value)
+
+    @on(Input.Submitted, "#menu-search")
+    def _search_submitted(self) -> None:
+        box = self.query_one("#menu-list", OptionList)
+        if self._filtered:
+            idx = box.highlighted if box.highlighted is not None and box.highlighted < len(self._filtered) else 0
+            self.dismiss(self._filtered[idx][0])
+
+    @on(OptionList.OptionSelected, "#menu-list")
+    def _picked(self, event: OptionList.OptionSelected) -> None:
+        if 0 <= event.option_index < len(self._filtered):
+            self.dismiss(self._filtered[event.option_index][0])
+
+    def on_key(self, event) -> None:
+        if event.key in ("down", "up"):
+            box = self.query_one("#menu-list", OptionList)
+            if self._filtered:
+                if event.key == "down":
+                    box.action_cursor_down()
+                else:
+                    box.action_cursor_up()
+                event.stop()
+                event.prevent_default()
 
     def action_close(self) -> None:
         self.dismiss(None)

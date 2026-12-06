@@ -41,39 +41,87 @@ class Chip(Static):
 
 
 class PermissionBar(Horizontal):
-    """One line above the prompt: "Выполнить: rm -rf build   [Разрешить ⏎] [Отклонить esc] [Полный доступ]"."""
+    """One line above the prompt: "Выполнить: rm -rf build   [Разрешить ⏎] [Всегда] [Отклонить esc] [Полный доступ]"."""
 
     def __init__(self, on_decide, **kwargs) -> None:
         super().__init__(**kwargs)
         self.perm_text = Static(id="perm-text")
         self.perm_decide = on_decide
         self.perm_ok = Chip(tr(" Разрешить ⏎ "), lambda: self.perm_decide("once"), classes="chip ok")
+        self.perm_always = Chip(tr(" Всегда в сессии "), lambda: self.perm_decide("always"), classes="chip always")
         self.perm_no = Chip(tr(" Отклонить esc "), lambda: self.perm_decide("deny"), classes="chip no")
         self.perm_full = Chip(tr(" Полный доступ "), lambda: self.perm_decide("full"), classes="chip full")
 
     def compose(self):
         yield self.perm_text
         yield self.perm_ok
+        yield self.perm_always
         yield self.perm_no
         yield self.perm_full
 
     def show(self, req) -> None:
         text = Text()
-        verb = tr("Изменить") if req.kind == "edit" else tr("Выполнить")
+        verb = tr("Изменить файл") if req.kind == "edit" else (tr("Прочитать секретный файл") if req.kind == "read" else tr("Выполнить"))
         text.append(f"{verb}: ", style="bold")
         text.append(req.title, style="bold red" if req.dangerous else "bold")
         for why in req.danger:
             text.append(f"  · {why}", style="red")
         for why in req.warnings:
             text.append(f"  · {why}", style="yellow")
-        text.append(tr("\nEnter — разрешить · Esc — отклонить · напишите текст и Enter — отклонить с пояснением"),
+        text.append(tr("\nНажмите Enter — разрешить · Esc — отклонить · или напишите словами, как сделать иначе"),
                     style="dim")
         self.perm_text.update(text)
+        self.perm_always.display = not req.dangerous
         self.set_class(req.dangerous, "danger")
         self.display = True
 
     def hide(self) -> None:
         self.display = False
+
+
+class QuickActionBar(Horizontal):
+    """1-line clickable toolbar above the input so beginners never have to memorize slash commands."""
+
+    def __init__(self, actions: list[tuple[str, Callable[[], None]]], **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._actions = actions
+
+    def compose(self):
+        for label, cb in self._actions:
+            yield Chip(label, cb, classes="chip quick")
+
+
+class WelcomePanel(Vertical):
+    """Friendly start screen with live 3-step readiness strip and 1-click starter actions."""
+
+    def __init__(
+        self,
+        logo: Static,
+        steps: list[tuple[bool, str, Callable[[], None]]],
+        starters: list[tuple[str, Callable[[], None]]],
+        **kwargs,
+    ) -> None:
+        super().__init__(**kwargs)
+        self._logo = logo
+        self._steps = steps
+        self._starters = starters
+
+    def compose(self):
+        yield self._logo
+        with Vertical(id="welcome-box"):
+            yield Static(tr("Быстрый старт (нажмите на любой шаг):"), classes="welcome-section")
+            with Horizontal(classes="welcome-row"):
+                for done, label, cb in self._steps:
+                    mark = "✓ " if done else "○ "
+                    cls = "chip step done" if done else "chip step pending"
+                    yield Chip(f" {mark}{label} ", cb, classes=cls)
+            yield Static(tr("Популярные действия — просто нажмите или напишите задачу внизу:"), classes="welcome-section")
+            with Horizontal(classes="welcome-row"):
+                for label, cb in self._starters[:4]:
+                    yield Chip(f" {label} ", cb, classes="chip starter")
+            with Horizontal(classes="welcome-row"):
+                for label, cb in self._starters[4:]:
+                    yield Chip(f" {label} ", cb, classes="chip starter")
 
 
 class AttachmentBar(Horizontal):
@@ -148,12 +196,23 @@ class PromptInput(TextArea):
         pass
 
     def __init__(self, **kwargs) -> None:
-        super().__init__(soft_wrap=True, show_line_numbers=False, tab_behavior="focus", **kwargs)
+        try:
+            super().__init__(
+                soft_wrap=True, show_line_numbers=False, tab_behavior="focus",
+                placeholder=tr("Напишите задачу (Enter — отправить · / — команды · @ — файлы · Alt+V — скриншот)…"),
+                **kwargs,
+            )
+        except TypeError:  # older Textual without TextArea.placeholder
+            super().__init__(soft_wrap=True, show_line_numbers=False, tab_behavior="focus", **kwargs)
         self._prompt_history: list[str] = []
         self._prompt_pos = 0
         self.mention_list: MentionList | None = None
         self.permission_handler = None  # set while the agent waits for approval
         self.has_attachments: Callable[[], bool] | None = None
+
+    def set_hint(self, text: str) -> None:
+        if hasattr(self, "placeholder"):
+            self.placeholder = text
 
     def suggestion_query(self) -> tuple[str, str] | None:
         """('command', 'rev') while typing '/rev' at the start, ('mention', 'src/a') after '@', else None."""
@@ -526,14 +585,16 @@ class TodoBar(Static):
 class BrowserPane(Vertical):
     """Embedded in-app headless browser viewer (never opens an external full-screen window)."""
 
-    def __init__(self, on_open, on_back, on_reload, on_close, **kwargs) -> None:
+    def __init__(self, on_open, on_back, on_reload, on_close, on_click_link=None, **kwargs) -> None:
         super().__init__(**kwargs)
         self._on_open = on_open
         self._on_back = on_back
         self._on_reload = on_reload
         self._on_close = on_close
+        self._on_click_link = on_click_link
         self.url_input = Input(placeholder="https://... / http://localhost:3000", id="browser-url")
         self.meta = Static(tr("🧭 Встроенный headless-браузер (без всплывающих окон)"), id="browser-meta")
+        self.links_bar = Horizontal(id="browser-links")
         self.preview = Static("", id="browser-preview")
         self.body = Static("", id="browser-body")
         self.display = False
@@ -545,6 +606,7 @@ class BrowserPane(Vertical):
             yield self.url_input
             yield Chip(" × ", self._on_close, classes="chip no")
         yield self.meta
+        yield self.links_bar
         with VerticalScroll(id="browser-scroll"):
             yield self.preview
             yield self.body
@@ -560,7 +622,11 @@ class BrowserPane(Vertical):
             self.meta.update(Text(tr("🧭 Встроенный headless-браузер — введите адрес или /browser <url>"), style="dim"))
             self.preview.update("")
             self.preview.display = False
-            self.body.update("")
+            self.body.update(Text(
+                tr("Откройте любой сайт или локальное приложение (например localhost:3000).\n"
+                   "Всё открывается прямо здесь — внешний браузер не всплывёт."),
+                style="dim",
+            ))
             return
         eng = "HEADLESS CHROMIUM" if page.engine == "playwright" else "HTTP"
         meta = Text()
@@ -569,6 +635,21 @@ class BrowserPane(Vertical):
             meta.append(f" {page.status} ", style="green" if page.status < 400 else "red")
         meta.append("  " + (page.title or page.url)[:70], style="bold")
         self.meta.update(meta)
+
+        if self._on_click_link is not None and self.is_mounted:
+            async def _mount_links(links=list(page.links[:5])) -> None:
+                await self.links_bar.remove_children()
+                if not links:
+                    self.links_bar.display = False
+                    return
+                chips = [
+                    Chip(f" [{i}] {lbl[:16]} ", lambda href=href: self._on_open(href), classes="chip quick")
+                    for i, (lbl, href) in enumerate(links, 1)
+                ]
+                await self.links_bar.mount(*chips)
+                self.links_bar.display = True
+
+            self.app.run_worker(_mount_links(), group="browser-links", exclusive=True)
 
         shot_preview = render_png_preview(page.screenshot, max_width=56, max_height=14) if page.screenshot else None
         if shot_preview is not None:
