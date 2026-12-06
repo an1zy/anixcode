@@ -305,8 +305,15 @@ def test_project_mcp_skills_global_rules_and_wal(tmp_path):
 
 def test_tui_boots_with_browser_pane_and_todo_bar(tmp_path):
     from anixcode.tui.app import AnixApp
-    from anixcode.tui.screens import SetupScreen
+    from anixcode.tui.screens import ModelPickerScreen, SetupScreen
     from anixcode.tui.widgets import BrowserPane, TodoBar
+
+    class FakeModelClient:
+        async def list_models(self):
+            return ["deepseek-chat", "deepseek-reasoner", "qwen-coder"]
+
+        async def aclose(self):
+            pass
 
     async def go():
         store = Store(tmp_path / "tui.db")
@@ -326,6 +333,21 @@ def test_tui_boots_with_browser_pane_and_todo_bar(tmp_path):
             app.action_reasoning("medium")
             await pilot.pause()
             assert app.settings.reasoning_effort == "medium"
+
+            # Direct /model <name> switches immediately
+            app._llm_client = FakeModelClient()
+            app.action_model("qwen-coder")
+            assert app.settings.model == "qwen-coder" and app.agent.model == "qwen-coder"
+
+            # Clicking model / calling /model opens ModelPickerScreen with live list & filter
+            app.action_model()
+            await pilot.pause(0.1)
+            assert isinstance(app.screen, ModelPickerScreen)
+            app.screen._render_list("reasoner")
+            app.screen._confirm()
+            await pilot.pause()
+            assert app.settings.model == "deepseek-reasoner" and app.agent.model == "deepseek-reasoner"
+
             app.action_connect()
             await pilot.pause()
             assert isinstance(app.screen, SetupScreen)

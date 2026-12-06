@@ -37,7 +37,7 @@ from ..settings import Credentials, Settings, config_dir, load_auth, load_projec
 from ..storage import Session, Store
 from ..tools import ToolContext, ToolResult, default_tools
 from .anim import THEME_LABELS, ActivityIndicator, AnimatedLogo, Gradient, make_themes, palette
-from .screens import HelpScreen, ProjectScreen, SessionsScreen, SetupScreen, ThemeScreen
+from .screens import HelpScreen, ModelPickerScreen, ProjectScreen, SessionsScreen, SetupScreen, ThemeScreen
 from .widgets import (
     AssistantMessage, AttachmentBar, BrowserPane, BtwCard, Chip, ErrorMessage, MentionList, Notice, PermissionBar,
     PromptInput, ReasoningBlock, TodoBar, ToolCard, UserMessage,
@@ -119,7 +119,7 @@ class AnixApp(App):
             yield MentionList(id="mentions")
             yield PromptInput(id="prompt")
         with Horizontal(id="statusbar"):
-            yield Chip("", self.action_connect, id="status-model")
+            yield Chip("", self.action_model, id="status-model")
             yield Static(id="status-usage")
             yield Chip("", self.action_toggle_access, id="status-access")
 
@@ -533,6 +533,9 @@ class AnixApp(App):
             return
         if cmd.action == "browser":
             self.action_browser(args)
+            return
+        if cmd.action == "model":
+            self.action_model(args)
             return
         if cmd.action == "reasoning":
             self.action_reasoning(args)
@@ -1202,6 +1205,39 @@ class AnixApp(App):
         self._refresh_bars()
         self.notify(tr("Plan: агент только читает и планирует") if self._agent_mode == "plan"
                     else tr("Build: агент может править код"), timeout=2)
+
+    def action_model(self, args: str = "") -> None:
+        if isinstance(self.screen, (ModelPickerScreen, SetupScreen)):
+            return
+        if not self.settings.provider or self._llm_client is None:
+            self.action_connect()
+            return
+        direct = args.strip()
+        if direct:
+            self._switch_model(direct)
+            return
+        provider_name = providers.get(self.settings.provider, self.settings).name
+
+        def done(choice: str | None) -> None:
+            if choice == "__connect__":
+                self.action_connect()
+                return
+            if choice:
+                self._switch_model(choice)
+            self.query_one(PromptInput).focus()
+
+        self.push_screen(ModelPickerScreen(provider_name, self.settings.model, self._llm_client), done)
+
+    def _switch_model(self, model_id: str) -> None:
+        self.settings.model = model_id
+        save_settings(self.settings, self.config_base)
+        if self.agent is not None:
+            self.agent.model = model_id
+        else:
+            self._build_agent()
+        self.session.model = model_id
+        self._refresh_bars()
+        self.notify(tr("Модель: {0}", model_id), timeout=3)
 
     def action_connect(self) -> None:
         if isinstance(self.screen, SetupScreen):

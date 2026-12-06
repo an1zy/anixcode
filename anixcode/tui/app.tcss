@@ -260,6 +260,10 @@ ModalScreen {
 #models.visible {
     display: block;
 }
+#model-picker-list {
+    height: 14;
+    margin: 1 0 0 0;
+}
 #session-list {
     height: auto;
     max-height: 20;

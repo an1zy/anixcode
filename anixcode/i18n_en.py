@@ -529,4 +529,16 @@ EN: dict[str, str] = {
     '✓ Подключение работает! Найдено моделей: {0}. Можно нажимать «Сохранить и начать».':
         '✓ Connection works! Found {0} models. Click “Save & start”.',
     '✓ Цель достигнута ({0}/{1})': '✓ Goal achieved ({0}/{1})',
+    # v0.12.5: quick model picker (/model & clicking model in statusbar)
+    '[имя]': '[name]',
+    'Выбрать': 'Select',
+    'Моделей: {0} · ↑↓ и Enter для выбора': 'Models: {0} · ↑↓ and Enter to pick',
+    'Модель · {0}': 'Model · {0}',
+    'Модель: {0}': 'Model: {0}',
+    'Поиск или название модели…': 'Search or enter a model name…',
+    'Провайдер и ключ': 'Provider & key',
+    'Сервер не вернул список — введите название модели и нажмите Enter.':
+        'Server returned no list — type a model name and press Enter.',
+    'быстро переключить модель текущего провайдера': 'quickly switch model for the current provider',
+    'подключить провайдера и API-ключ': 'connect a provider and API key',
 }

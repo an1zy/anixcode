@@ -79,9 +79,8 @@ ACTIONS: tuple[Command, ...] = (
     Command("undo", tr("откатить правки файлов из последнего ответа"), action="undo"),
     Command("redo", tr("вернуть то, что откатили /undo"), action="redo"),
     Command("compact", tr("сжать историю, чтобы освободить контекст"), action="compact"),
-    Command("model", tr("модель, провайдер и API-ключ"), action="connect"),
-    Command("models", tr("модель, провайдер и API-ключ"), action="connect"),
-    Command("connect", tr("подключить провайдера"), action="connect"),
+    Command("model", tr("быстро переключить модель текущего провайдера"), action="model", args_hint=tr("[имя]")),
+    Command("connect", tr("подключить провайдера и API-ключ"), action="connect"),
     Command("project", tr("выбрать проект или склонировать репозиторий"), action="project"),
     Command("theme", tr("выбрать тему"), action="theme"),
     Command("themes", tr("выбрать тему"), action="theme"),
@@ -159,7 +158,8 @@ def all_commands(root: Path | None = None, config_dir: Path | None = None) -> li
 
 
 def find(name: str, commands: list[Command]) -> Command | None:
-    return next((c for c in commands if c.name == name.lower()), None)
+    target = "model" if name.lower() == "models" else name.lower()
+    return next((c for c in commands if c.name == target), None)
 
 
 def parse(text: str) -> tuple[str, str]:

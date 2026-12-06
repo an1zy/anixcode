@@ -270,6 +270,117 @@ class SetupScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+class ModelPickerScreen(ModalScreen[str | None]):
+    """Quick model switcher for the active provider: live fetch + search filter.
+
+    Returns:
+      - chosen model id (str)
+      - "__connect__" if the user wants to switch provider / edit API key
+      - None on cancel
+    """
+
+    BINDINGS = [("escape", "cancel", tr("Отмена"))]
+
+    def __init__(self, provider_name: str, current_model: str, client) -> None:
+        super().__init__()
+        self._provider_name = provider_name
+        self._current_model = current_model
+        self._client = client
+        self._all_models: list[str] = []
+        self._filtered: list[str] = []
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dialog"):
+            yield Label(tr("Модель · {0}", self._provider_name), classes="dialog-title")
+            yield Input(placeholder=tr("Поиск или название модели…"), id="model-filter")
+            yield Static(tr("Загружаю список моделей…"), id="model-picker-status", classes="hint")
+            yield OptionList(id="model-picker-list")
+            with Horizontal(classes="buttons"):
+                yield Button(tr("Выбрать"), id="mp-pick", variant="primary")
+                yield Button(tr("Провайдер и ключ"), id="mp-connect")
+                yield Button(tr("Отмена"), id="mp-cancel")
+
+    def on_mount(self) -> None:
+        self.query_one("#model-filter", Input).focus()
+        self._load_models()
+
+    @work(exclusive=True, group="model-picker")
+    async def _load_models(self) -> None:
+        status = self.query_one("#model-picker-status", Static)
+        try:
+            models = await self._client.list_models()
+        except LLMError as e:
+            status.update(Text(str(e).splitlines()[0], style="red"))
+            return
+        self._all_models = models
+        if not models:
+            status.update(tr("Сервер не вернул список — введите название модели и нажмите Enter."))
+            return
+        self._render_list(self.query_one("#model-filter", Input).value)
+
+    def _render_list(self, query: str) -> None:
+        q = query.strip().lower()
+        self._filtered = [m for m in self._all_models if not q or q in m.lower()]
+        box = self.query_one("#model-picker-list", OptionList)
+        box.clear_options()
+        for m in self._filtered:
+            if m == self._current_model:
+                box.add_option(Text.assemble(("● ", "bold"), (m, "bold")))
+            else:
+                box.add_option(Text(f"  {m}"))
+        status = self.query_one("#model-picker-status", Static)
+        status.update(tr("Моделей: {0} · ↑↓ и Enter для выбора", len(self._filtered)))
+        if self._filtered:
+            if self._current_model in self._filtered and not q:
+                box.highlighted = self._filtered.index(self._current_model)
+            else:
+                box.highlighted = 0
+
+    @on(Input.Changed, "#model-filter")
+    def _filter_changed(self, event: Input.Changed) -> None:
+        if self._all_models:
+            self._render_list(event.value)
+
+    @on(Input.Submitted, "#model-filter")
+    def _filter_submitted(self) -> None:
+        self._confirm()
+
+    @on(OptionList.OptionSelected, "#model-picker-list")
+    def _option_picked(self, event: OptionList.OptionSelected) -> None:
+        if 0 <= event.option_index < len(self._filtered):
+            self.dismiss(self._filtered[event.option_index])
+
+    def _confirm(self) -> None:
+        box = self.query_one("#model-picker-list", OptionList)
+        typed = self.query_one("#model-filter", Input).value.strip()
+        if self._filtered and box.highlighted is not None and 0 <= box.highlighted < len(self._filtered):
+            self.dismiss(self._filtered[box.highlighted])
+        elif typed:
+            self.dismiss(typed)
+
+    def on_key(self, event) -> None:
+        if event.key in ("down", "up") and self._filtered:
+            box = self.query_one("#model-picker-list", OptionList)
+            if event.key == "down":
+                box.action_cursor_down()
+            else:
+                box.action_cursor_up()
+            event.stop()
+            event.prevent_default()
+
+    @on(Button.Pressed, "#mp-pick")
+    def _pick_pressed(self) -> None:
+        self._confirm()
+
+    @on(Button.Pressed, "#mp-connect")
+    def _connect_pressed(self) -> None:
+        self.dismiss("__connect__")
+
+    @on(Button.Pressed, "#mp-cancel")
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 class ThemeScreen(ModalScreen[str | None]):
     """Theme picker with live preview."""
 
