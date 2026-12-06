@@ -29,7 +29,7 @@ class Settings:
     animations: bool = True
     # "ask" | "allow" | "deny" for tools that change things. Reading is always allowed.
     permissions: dict[str, str] = field(default_factory=lambda: {"edit": "ask", "exec": "ask"})
-    max_steps: int = 50
+    max_steps: int = 0  # 0 = unlimited (stop anytime with Esc)
     full_access: bool = False  # the agent edits and runs commands without asking
     confirm_dangerous: bool = False  # if true, dangerous shell commands still ask even in full_access
     protect_secrets: bool = True  # warn/ask before reading .env, private keys, credentials
@@ -74,6 +74,8 @@ def load_settings(base: Path | None = None) -> Settings:
         raw["theme"] = "anix"  # 0.1.0 saved its old default theme; switch to the new default once
     if raw.get("theme") == "opencode":
         raw["theme"] = "noir"  # renamed in 0.8
+    if raw.get("max_steps") == 50:
+        raw["max_steps"] = 0  # old default cap removed; 0 = unlimited
     s = Settings(**{k: v for k, v in raw.items() if k in known})
     s.permissions = {k: v for k, v in dict(s.permissions).items() if v in PERMISSION_VALUES}
     s.custom_providers = [

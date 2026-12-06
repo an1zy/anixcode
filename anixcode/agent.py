@@ -169,7 +169,7 @@ class SubagentTool(Tool):
         sub_settings = Settings(
             provider=self._parent.settings.provider,
             model=self._parent.settings.model,
-            max_steps=min(15, self._parent.settings.max_steps),
+            max_steps=15 if self._parent.settings.max_steps <= 0 else min(15, self._parent.settings.max_steps),
             context_window=self._parent.settings.context_window,
             protect_secrets=self._parent.settings.protect_secrets,
             full_access=self._parent.settings.full_access,
@@ -397,7 +397,9 @@ class Agent:
         system = {"role": "system", "content": system_prompt(self.ctx.root, self.mode, goal=self.active_goal)}
         overflow_retried = False
         gave_up = False  # compaction could not shrink the history: don't retry every step
-        for _step in range(self.settings.max_steps):
+        step = 0
+        while self.settings.max_steps <= 0 or step < self.settings.max_steps:
+            step += 1
             limit = self.window * compaction.COMPACT_AT
             try:
                 gave_up, compact_events = await self._maybe_compact(session, limit, gave_up)

@@ -346,5 +346,21 @@ def test_tui_boots_with_browser_pane_and_todo_bar(tmp_path):
     asyncio.run(go())
 
 
+def test_unlimited_steps_by_default_and_legacy_50_migrates(tmp_path):
+    from anixcode.settings import load_settings
+
+    # Old settings.json with default max_steps=50 migrates to 0 (unlimited)
+    (tmp_path / "settings.json").write_text('{"max_steps": 50}', encoding="utf-8")
+    assert load_settings(tmp_path).max_steps == 0
+
+    (tmp_path / "a.txt").write_text("hi\n")
+    script = [Completion(tool_calls=[_call("read", f"r{i}", path="a.txt")]) for i in range(55)]
+    script.append(Completion(text="finished after 55 steps"))
+    agent = Agent(ScriptClient(script), "m", tmp_path, Settings())
+    events = asyncio.run(_collect(agent.run(Session("u1", str(tmp_path)), "run long")))
+    assert isinstance(events[-1], Done)
+    assert any(isinstance(e, TextDelta) and "55 steps" in e.text for e in events)
+
+
 async def _collect(aiter):
     return [ev async for ev in aiter]
