@@ -103,8 +103,8 @@ class AnixApp(App):
     def compose(self) -> ComposeResult:
         with Horizontal(id="header"):
             yield Brand(id="brand")
-            yield Chip(tr(" ☰ Меню "), self.action_quick_menu, id="menu-chip")
-            yield Chip(tr(" 🧭 Браузер "), self.action_toggle_browser, id="browser-chip")
+            yield Chip(tr(" ≡ Меню "), self.action_quick_menu, id="menu-chip")
+            yield Chip(tr(" Браузер "), self.action_toggle_browser, id="browser-chip")
             yield Chip("BUILD", self.action_toggle_mode, id="mode")
         with Horizontal(id="workspace"):
             with VerticalScroll(id="chat"):
@@ -120,11 +120,11 @@ class AnixApp(App):
             yield AttachmentBar(self._remove_image, id="attachments")
             yield MentionList(id="mentions")
             yield QuickActionBar([
-                (tr("⌘ Команды"), lambda: self._prefill("/")),
-                (tr("📁 Файл"), lambda: self._prefill("@")),
-                (tr("🖼 Фото"), self.action_paste_image),
-                (tr("🎯 Цель"), lambda: self._prefill("/goal ")),
-                (tr("💬 Вопрос"), lambda: self._prefill("/btw ")),
+                (tr("/ Команды"), lambda: self._prefill("/")),
+                (tr("@ Файл"), lambda: self._prefill("@")),
+                (tr("+ Фото"), self.action_paste_image),
+                ("/goal", lambda: self._prefill("/goal ")),
+                ("/btw", lambda: self._prefill("/btw ")),
                 (tr("↶ Откат"), self.action_undo),
                 (tr("? Помощь"), self.action_help),
             ], id="quick-bar")
@@ -172,14 +172,14 @@ class AnixApp(App):
              lambda: self._run_starter_command("/init")),
         ]
         starters = [
-            (tr("🔍 Изучить проект"), lambda: self._run_starter_command("/init")),
-            (tr("🐛 Проверить код"), lambda: self._run_starter_command("/review")),
-            (tr("🧪 Запустить тесты"), lambda: self._run_starter_command("/test")),
-            (tr("🎯 Поставить цель"), lambda: self._prefill("/goal ")),
-            (tr("💬 Быстрый вопрос"), lambda: self._prefill("/btw ")),
-            (tr("🧭 Открыть браузер"), self.action_toggle_browser),
-            (tr("🎨 Сменить тему"), self.action_cycle_theme),
-            (tr("❓ Как пользоваться"), self.action_help),
+            (tr("Изучить проект (/init)"), lambda: self._run_starter_command("/init")),
+            (tr("Проверить код (/review)"), lambda: self._run_starter_command("/review")),
+            (tr("Запустить тесты (/test)"), lambda: self._run_starter_command("/test")),
+            (tr("Поставить цель (/goal)"), lambda: self._prefill("/goal ")),
+            (tr("Быстрый вопрос (/btw)"), lambda: self._prefill("/btw ")),
+            (tr("Открыть браузер"), self.action_toggle_browser),
+            (tr("Сменить тему"), self.action_cycle_theme),
+            (tr("Как пользоваться"), self.action_help),
         ]
         return WelcomePanel(logo, steps, starters, id="welcome")
 
@@ -323,19 +323,19 @@ class AnixApp(App):
         mode = self.agent.mode if self.agent else self._agent_mode
         goal_on = bool(self.agent and self.agent.active_goal)
         badge = self.query_one("#mode", Chip)
-        badge.update(" 🎯 GOAL " if goal_on else (" 👁 PLAN " if mode == "plan" else " ✎ BUILD "))
+        badge.update("GOAL" if goal_on else ("PLAN" if mode == "plan" else "BUILD"))
         badge.set_class(mode == "plan" and not goal_on, "plan")
         badge.set_class(goal_on, "goal")
         if self.settings.ready:
-            model = Text("🤖 " + self.settings.model, style="bold")
+            model = Text(self.settings.model, style="bold")
             if self.settings.reasoning_effort:
                 model.append(f" · {self.settings.reasoning_effort}", style="dim")
         else:
-            model = Text(tr("⚠ Модель не подключена — нажмите здесь"), style="bold yellow")
+            model = Text(tr("Модель не подключена — нажмите здесь"), style="bold yellow")
         s = self.session
         usage = Text(f"↑{_tokens(s.tokens_in)} ↓{_tokens(s.tokens_out)}", style="dim")
         if s.tokens_cached:
-            usage.append(f" ⚡{_tokens(s.tokens_cached)}", style="green dim")
+            usage.append(f" · cache {_tokens(s.tokens_cached)}", style="green dim")
         cost_str = format_cost(estimate_cost(self.settings.model, s.tokens_in, s.tokens_out, s.tokens_cached))
         if cost_str:
             usage.append(f" {cost_str}", style="dim")
@@ -555,7 +555,7 @@ class AnixApp(App):
         if self._agent_busy:
             self._queued_prompts.append((text, None, images or None))
             preview = text[:60] + ("…" if len(text) > 60 else "")
-            self._post_notice(Text(tr("⏳ Поставлено в очередь ({0}): {1}", len(self._queued_prompts), preview), style="dim"))
+            self._post_notice(Text(tr("В очереди ({0}): {1}", len(self._queued_prompts), preview), style="dim"))
             return
         self.run_agent(text, images=images or None)
 
@@ -717,13 +717,13 @@ class AnixApp(App):
                         assistant = None
                     self._refresh_bars()
                     if ev.status == "running" and ev.round > 1:
-                        await chat.mount(Notice(Text(tr("🎯 Цель · раунд {0}/{1}", ev.round, ev.max_rounds), style="bold yellow")))
+                        await chat.mount(Notice(Text(tr("Цель · раунд {0}/{1}", ev.round, ev.max_rounds), style="bold yellow")))
                     elif ev.status == "complete":
-                        await chat.mount(Notice(Text(tr("🎯 Цель достигнута ({0}/{1})", ev.round, ev.max_rounds), style="bold green")))
+                        await chat.mount(Notice(Text(tr("✓ Цель достигнута ({0}/{1})", ev.round, ev.max_rounds), style="bold green")))
                     elif ev.status == "blocked":
-                        await chat.mount(Notice(Text(tr("🎯 Цель заблокирована ({0}/{1})", ev.round, ev.max_rounds), style="bold yellow")))
+                        await chat.mount(Notice(Text(tr("Цель заблокирована ({0}/{1})", ev.round, ev.max_rounds), style="bold yellow")))
                     elif ev.status == "limit":
-                        await chat.mount(Notice(Text(tr("🎯 Достигнут лимит раундов цели ({0})", ev.max_rounds), style="yellow")))
+                        await chat.mount(Notice(Text(tr("Достигнут лимит раундов цели ({0})", ev.max_rounds), style="yellow")))
                 elif isinstance(ev, StepFinished):
                     self._refresh_bars()
                 elif isinstance(ev, AgentError):
@@ -762,13 +762,13 @@ class AnixApp(App):
         if goal.lower() in ("stop", "cancel", "off"):
             if self._agent_busy and self.agent and self.agent.active_goal:
                 self.action_interrupt()
-                self.notify(tr("🎯 Режим цели остановлен"), timeout=2)
+                self.notify(tr("Режим цели остановлен"), timeout=2)
             else:
                 self.notify(tr("Сейчас нет активной цели."), severity="warning")
             return
         if not goal:
             if self.agent and self.agent.active_goal:
-                self._post_notice(Text(tr("🎯 Активная цель: {0}", self.agent.active_goal), style="bold yellow"))
+                self._post_notice(Text(tr("Активная цель: {0}", self.agent.active_goal), style="bold yellow"))
             else:
                 self.notify(tr("Использование: /goal <описание цели> · /goal stop"), severity="warning")
             return
@@ -784,7 +784,7 @@ class AnixApp(App):
         if images:
             self._pending_images.clear()
             self._sync_attachments()
-        self.run_agent(goal, display=f"🎯 /goal {goal}", images=images or None, goal_mode=True)
+        self.run_agent(goal, display=f"/goal {goal}", images=images or None, goal_mode=True)
 
     def action_btw(self, args: str = "") -> None:
         question = args.strip()
@@ -823,9 +823,9 @@ class AnixApp(App):
             pane.render_page(page)
             chip = self.query_one("#browser-chip", Chip)
             if page.url:
-                chip.update(Text(" 🧭 " + (page.title or page.url)[:18] + " ", style="bold"))
+                chip.update(Text(" " + (page.title or page.url)[:20] + " ", style="bold"))
             else:
-                chip.update(tr(" 🧭 Браузер "))
+                chip.update(tr(" Браузер "))
         except Exception:
             pass
 
@@ -843,7 +843,7 @@ class AnixApp(App):
         async def go() -> None:
             pane = self.query_one(BrowserPane)
             pane.display = True
-            pane.meta.update(Text(tr("🧭 Загружаю {0}…", url), style="yellow"))
+            pane.meta.update(Text(tr("Загружаю {0}…", url), style="yellow"))
             try:
                 await self._browser.open(url)
             except BrowserError as e:
@@ -884,7 +884,7 @@ class AnixApp(App):
 
     def action_skills(self) -> None:
         skills = discover_skills(self.project_root, self.config_base or config_dir())
-        out = Text(tr("📚 Навыки (SKILL.md)\n"), style="bold")
+        out = Text(tr("Навыки (SKILL.md)\n"), style="bold")
         if not skills:
             out.append(tr("  Пока нет ни одного. Положите SKILL.md в .anixcode/skills/<имя>/SKILL.md"), style="dim")
         else:
@@ -1020,8 +1020,8 @@ class AnixApp(App):
             (tr("Режим"), ("PLAN" if self.agent and self.agent.mode == "plan" else "BUILD") + " · "
              + (tr("полный доступ") if self.settings.full_access else tr("спрашивать разрешение"))),
             (tr("Токены"), f"↑{_tokens(s.tokens_in)} ↓{_tokens(s.tokens_out)}"
-             + (f"  ⚡{_tokens(s.tokens_cached)}" if s.tokens_cached else "")
-             + ("  " + format_cost(estimate_cost(self.settings.model, s.tokens_in, s.tokens_out, s.tokens_cached))
+             + (f" · cache {_tokens(s.tokens_cached)}" if s.tokens_cached else "")
+             + (" · " + format_cost(estimate_cost(self.settings.model, s.tokens_in, s.tokens_out, s.tokens_cached))
                 if format_cost(estimate_cost(self.settings.model, s.tokens_in, s.tokens_out, s.tokens_cached)) else "")),
         ]
         if self.agent:
@@ -1299,26 +1299,26 @@ class AnixApp(App):
         if isinstance(self.screen, QuickMenuScreen):
             return
         items = [
-            ("connect", tr("🤖 Подключить модель"), tr("выбрать провайдера, ключ и модель"), "Ctrl+O"),
-            ("project", tr("📂 Выбрать проект"), tr("открыть папку или склонировать с GitHub"), "Ctrl+P"),
-            ("init", tr("🔍 Изучить проект"), tr("агент разберёт код и создаст AGENTS.md"), "/init"),
-            ("goal", tr("🎯 Поставить цель"), tr("автономная работа до полной проверки"), "/goal"),
-            ("btw", tr("💬 Быстрый вопрос"), tr("спросить без изменения истории диалога"), "/btw"),
-            ("browser", tr("🧭 Встроенный браузер"), tr("открыть сайт/localhost прямо в окне"), "Ctrl+B"),
-            ("review", tr("🐛 Проверить изменения"), tr("поиск багов и рисков в текущем коде"), "/review"),
-            ("test", tr("🧪 Запустить тесты"), tr("найти тесты, прогнать и починить"), "/test"),
-            ("commit", tr("💾 Сделать коммит"), tr("подготовить и закоммитить изменения"), "/commit"),
-            ("undo", tr("↶ Откатить правки"), tr("вернуть файлы к состоянию до ответа"), "/undo"),
-            ("redo", tr("↷ Вернуть правки"), tr("повторить откаченные правки"), "/redo"),
-            ("mode", tr("✎ Режим Build / Plan"), tr("править код или только читать/планировать"), "Tab"),
-            ("permissions", tr("🔓 Полный доступ"), tr("включить/выключить запросы подтверждений"), "F2"),
-            ("image", tr("🖼 Вставить скриншот"), tr("прикрепить изображение из буфера обмена"), "Alt+V"),
-            ("sessions", tr("🕘 Прошлые сессии"), tr("вернуться к предыдущему диалогу"), "Ctrl+S"),
-            ("new", tr("✨ Новая сессия"), tr("начать чистый диалог в этом проекте"), "Ctrl+N"),
-            ("theme", tr("🎨 Выбрать тему"), tr("сменить цвета интерфейса с предпросмотром"), "Ctrl+T"),
-            ("language", tr("🌐 Сменить язык"), tr("переключить Русский / English"), "/language"),
-            ("doctor", tr("🩺 Проверка системы"), tr("проверить модель, git, ripgrep, браузер"), "/doctor"),
-            ("help", tr("❓ Справка"), tr("все горячие клавиши и команды"), "F1"),
+            ("connect", tr("Подключить модель"), tr("выбрать провайдера, ключ и модель"), "Ctrl+O"),
+            ("project", tr("Выбрать проект"), tr("открыть папку или склонировать с GitHub"), "Ctrl+P"),
+            ("init", tr("Изучить проект"), tr("агент разберёт код и создаст AGENTS.md"), "/init"),
+            ("goal", tr("Поставить цель"), tr("автономная работа до полной проверки"), "/goal"),
+            ("btw", tr("Быстрый вопрос"), tr("спросить без изменения истории диалога"), "/btw"),
+            ("browser", tr("Встроенный браузер"), tr("открыть сайт/localhost прямо в окне"), "Ctrl+B"),
+            ("review", tr("Проверить изменения"), tr("поиск багов и рисков в текущем коде"), "/review"),
+            ("test", tr("Запустить тесты"), tr("найти тесты, прогнать и починить"), "/test"),
+            ("commit", tr("Сделать коммит"), tr("подготовить и закоммитить изменения"), "/commit"),
+            ("undo", tr("Откатить правки"), tr("вернуть файлы к состоянию до ответа"), "/undo"),
+            ("redo", tr("Вернуть правки"), tr("повторить откаченные правки"), "/redo"),
+            ("mode", tr("Режим Build / Plan"), tr("править код или только читать/планировать"), "Tab"),
+            ("permissions", tr("Полный доступ"), tr("включить/выключить запросы подтверждений"), "F2"),
+            ("image", tr("Вставить скриншот"), tr("прикрепить изображение из буфера обмена"), "Alt+V"),
+            ("sessions", tr("Прошлые сессии"), tr("вернуться к предыдущему диалогу"), "Ctrl+S"),
+            ("new", tr("Новая сессия"), tr("начать чистый диалог в этом проекте"), "Ctrl+N"),
+            ("theme", tr("Выбрать тему"), tr("сменить цвета интерфейса с предпросмотром"), "Ctrl+T"),
+            ("language", tr("Сменить язык"), tr("переключить Русский / English"), "/language"),
+            ("doctor", tr("Проверка системы"), tr("проверить модель, git, ripgrep, браузер"), "/doctor"),
+            ("help", tr("Справка"), tr("все горячие клавиши и команды"), "F1"),
         ]
 
         def done(choice: str | None) -> None:

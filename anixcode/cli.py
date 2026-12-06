@@ -205,7 +205,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 elif isinstance(ev, ToolFinished) and ev.result.error:
                     print(f"  ✗ {ev.result.output.splitlines()[0] if ev.result.output else ''}", file=sys.stderr)
                 elif isinstance(ev, GoalProgress):
-                    print(f"\n🎯 {ev.status} ({ev.round}/{ev.max_rounds})", file=sys.stderr, flush=True)
+                    print(f"\n· goal: {ev.status} ({ev.round}/{ev.max_rounds})", file=sys.stderr, flush=True)
                 elif isinstance(ev, AgentError):
                     print(f"\n✗ {ev.message}", file=sys.stderr)
                     code = 1

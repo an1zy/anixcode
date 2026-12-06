@@ -464,7 +464,7 @@ class QuickMenuScreen(ModalScreen[str | None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
-            yield Label(tr("☰ Быстрое меню действий"), classes="dialog-title")
+            yield Label(tr("Меню действий"), classes="dialog-title")
             yield Input(placeholder=tr("Поиск действия (например: браузер, цель, тест, тема, откат)…"), id="menu-search")
             yield OptionList(id="menu-list")
             yield Label(tr("↑↓ или клик — выбрать · Enter — выполнить · Esc — закрыть"), classes="hint")

@@ -25,7 +25,7 @@ _CMD_PREFIX = re.compile(r"^/([a-z0-9_-]*)$", re.IGNORECASE)
 TOOL_ICONS = {
     "read": "→", "ls": "▤", "glob": "⌕", "grep": "⌕",
     "edit": "✎", "multi_edit": "✎", "write": "✎", "bash": "$",
-    "todo": "☑", "web_fetch": "🌐", "browser": "🧭", "subagent": "⚡",
+    "todo": "☐", "web_fetch": "↗", "browser": "◈", "subagent": "»",
 }
 
 
@@ -570,7 +570,7 @@ class TodoBar(Static):
             return
         done = sum(1 for x in items if x.get("status") == "done")
         out = Text()
-        out.append(tr("☑ Задачи {0}/{1}", done, len(items)), style="bold")
+        out.append(tr("Задачи {0}/{1}", done, len(items)), style="bold")
         for item in items[:6]:
             st = item.get("status", "pending")
             mark, style = {"done": ("✓", "green dim"), "in_progress": ("◐", "bold yellow")}.get(st, ("○", "dim"))
@@ -593,7 +593,7 @@ class BrowserPane(Vertical):
         self._on_close = on_close
         self._on_click_link = on_click_link
         self.url_input = Input(placeholder="https://... / http://localhost:3000", id="browser-url")
-        self.meta = Static(tr("🧭 Встроенный headless-браузер (без всплывающих окон)"), id="browser-meta")
+        self.meta = Static(tr("Встроенный браузер (headless)"), id="browser-meta")
         self.links_bar = Horizontal(id="browser-links")
         self.preview = Static("", id="browser-preview")
         self.body = Static("", id="browser-body")
@@ -619,7 +619,7 @@ class BrowserPane(Vertical):
         if page.url and self.url_input.value != page.url:
             self.url_input.value = page.url
         if not page.url:
-            self.meta.update(Text(tr("🧭 Встроенный headless-браузер — введите адрес или /browser <url>"), style="dim"))
+            self.meta.update(Text(tr("Встроенный браузер — введите адрес или /browser <url>"), style="dim"))
             self.preview.update("")
             self.preview.display = False
             self.body.update(Text(
