@@ -91,39 +91,6 @@ class QuickActionBar(Horizontal):
             yield Chip(label, cb, classes="chip quick")
 
 
-class WelcomePanel(Vertical):
-    """Friendly start screen with live 3-step readiness strip and 1-click starter actions."""
-
-    def __init__(
-        self,
-        logo: Static,
-        steps: list[tuple[bool, str, Callable[[], None]]],
-        starters: list[tuple[str, Callable[[], None]]],
-        **kwargs,
-    ) -> None:
-        super().__init__(**kwargs)
-        self._logo = logo
-        self._steps = steps
-        self._starters = starters
-
-    def compose(self):
-        yield self._logo
-        with Vertical(id="welcome-box"):
-            yield Static(tr("Быстрый старт (нажмите на любой шаг):"), classes="welcome-section")
-            with Horizontal(classes="welcome-row"):
-                for done, label, cb in self._steps:
-                    mark = "✓ " if done else "○ "
-                    cls = "chip step done" if done else "chip step pending"
-                    yield Chip(f" {mark}{label} ", cb, classes=cls)
-            yield Static(tr("Популярные действия — просто нажмите или напишите задачу внизу:"), classes="welcome-section")
-            with Horizontal(classes="welcome-row"):
-                for label, cb in self._starters[:4]:
-                    yield Chip(f" {label} ", cb, classes="chip starter")
-            with Horizontal(classes="welcome-row"):
-                for label, cb in self._starters[4:]:
-                    yield Chip(f" {label} ", cb, classes="chip starter")
-
-
 class AttachmentBar(Horizontal):
     """Pending image attachments shown above the prompt. Click a chip to remove it."""
 

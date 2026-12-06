@@ -376,6 +376,8 @@ EN: dict[str, str] = {
     '<цель|stop>': '<goal|stop>',
     '? Помощь': '? Help',
     '@ Файл': '@ File',
+    'Ctrl+K: меню · Tab: Build/Plan · Ctrl+O: модель · F1: помощь':
+        'Ctrl+K: menu · Tab: Build/Plan · Ctrl+O: model · F1: help',
     'Enter — разрешить · Esc — отклонить · или напишите словами, как сделать иначе…':
         'Enter — allow · Esc — deny · or type what to do instead…',
     'GPT-4.1 / GPT-4o / o3 — стабильное качество и быстрые правки':

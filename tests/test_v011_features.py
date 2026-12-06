@@ -306,15 +306,15 @@ def test_project_mcp_skills_global_rules_and_wal(tmp_path):
 def test_tui_boots_with_browser_pane_and_todo_bar(tmp_path):
     from anixcode.tui.app import AnixApp
     from anixcode.tui.screens import QuickMenuScreen, SetupScreen
-    from anixcode.tui.widgets import BrowserPane, PromptInput, QuickActionBar, TodoBar, WelcomePanel
+    from anixcode.tui.widgets import BrowserPane, PromptInput, QuickActionBar, TodoBar
 
     async def go():
         store = Store(tmp_path / "tui.db")
         app = AnixApp(tmp_path, Settings(provider="deepseek", model="deepseek-chat", animations=False),
                       store, base=tmp_path)
         async with app.run_test() as pilot:
-            # Beginner-friendly WelcomePanel & QuickActionBar are visible on start
-            assert app.query_one(WelcomePanel) is not None
+            # Centered logo & QuickActionBar are visible on start
+            assert app.query_one("#welcome") is not None
             assert app.query_one(QuickActionBar) is not None
             pane = app.query_one(BrowserPane)
             todos = app.query_one(TodoBar)

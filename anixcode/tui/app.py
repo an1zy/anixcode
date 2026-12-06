@@ -40,7 +40,7 @@ from .anim import THEME_LABELS, ActivityIndicator, AnimatedLogo, Gradient, make_
 from .screens import HelpScreen, ProjectScreen, QuickMenuScreen, SessionsScreen, SetupScreen, ThemeScreen
 from .widgets import (
     AssistantMessage, AttachmentBar, BrowserPane, BtwCard, Chip, ErrorMessage, MentionList, Notice, PermissionBar,
-    PromptInput, QuickActionBar, ReasoningBlock, TodoBar, ToolCard, UserMessage, WelcomePanel,
+    PromptInput, QuickActionBar, ReasoningBlock, TodoBar, ToolCard, UserMessage,
 )
 
 def _tokens(n: int) -> str:
@@ -153,35 +153,12 @@ class AnixApp(App):
             return
         self._command(cmd)
 
-    def _welcome(self) -> WelcomePanel:
+    def _welcome(self) -> Static:
         footer = Text()
-        footer.append(f"v{__version__}\n", style="dim")
-        footer.append(tr("ИИ-помощник для кода: просто опишите задачу обычными словами или нажмите кнопку ниже."), style="dim")
-        logo = AnimatedLogo(footer, animate=self.settings.animations)
-        proj_ok = not projects.is_unsuitable(self.project_root)
-        rules_ok = (self.project_root / "AGENTS.md").exists()
-        steps = [
-            (self.settings.ready,
-             tr("1. Модель: {0}", self.settings.model[:22]) if self.settings.ready else tr("1. Подключить модель →"),
-             self.action_connect),
-            (proj_ok,
-             tr("2. Проект: {0}", self.project_root.name[:20]) if proj_ok else tr("2. Выбрать папку проекта →"),
-             self.action_projects),
-            (rules_ok,
-             tr("3. Правила: AGENTS.md") if rules_ok else tr("3. Изучить проект (/init)"),
-             lambda: self._run_starter_command("/init")),
-        ]
-        starters = [
-            (tr("Изучить проект (/init)"), lambda: self._run_starter_command("/init")),
-            (tr("Проверить код (/review)"), lambda: self._run_starter_command("/review")),
-            (tr("Запустить тесты (/test)"), lambda: self._run_starter_command("/test")),
-            (tr("Поставить цель (/goal)"), lambda: self._prefill("/goal ")),
-            (tr("Быстрый вопрос (/btw)"), lambda: self._prefill("/btw ")),
-            (tr("Открыть браузер"), self.action_toggle_browser),
-            (tr("Сменить тему"), self.action_cycle_theme),
-            (tr("Как пользоваться"), self.action_help),
-        ]
-        return WelcomePanel(logo, steps, starters, id="welcome")
+        footer.append(f"v{__version__}\n\n", style="dim")
+        footer.append(tr("Опишите задачу: агент сам прочитает код, внесёт правки и запустит команды.\n"), style="dim")
+        footer.append(tr("Ctrl+K: меню · Tab: Build/Plan · Ctrl+O: модель · F1: помощь"), style="dim")
+        return AnimatedLogo(footer, animate=self.settings.animations, id="welcome")
 
     def on_mount(self) -> None:
         import contextlib
@@ -1279,21 +1256,12 @@ class AnixApp(App):
                 self._build_agent()
                 self.session.model = self.settings.model
                 self._refresh_bars()
-                self.run_worker(self._refresh_welcome_if_empty())
                 self.notify(tr('Подключено: {0}', self.settings.model), timeout=3)
             self.query_one(PromptInput).focus()
             if self._pick_project:
                 self.call_after_refresh(self.action_projects)
 
         self.push_screen(SetupScreen(self.settings, self.auth, self.config_base), done)
-
-    async def _refresh_welcome_if_empty(self) -> None:
-        chat = self.query_one("#chat", VerticalScroll)
-        welcomes = list(chat.query("#welcome"))
-        if welcomes and not self.session.messages:
-            for w in welcomes:
-                await w.remove()
-            await chat.mount(self._welcome())
 
     def action_quick_menu(self) -> None:
         if isinstance(self.screen, QuickMenuScreen):
