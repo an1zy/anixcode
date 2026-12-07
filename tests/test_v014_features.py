@@ -80,13 +80,14 @@ def test_credentials_multi_key_and_settings_roundtrip(tmp_path):
     loaded = load_auth(base=tmp_path)
     assert loaded["gemini"].all_keys() == ["k1", "k2", "k3"]
 
+    assert Settings().eco_mode is True
     s = Settings(small_model="gemini-2.5-flash", fallback_models=["deepseek-chat", "gpt-4.1-mini"],
-                 eco_mode=True, session_budget=1.5, prune_at_tokens=40_000)
+                 eco_mode=False, session_budget=1.5, prune_at_tokens=40_000)
     save_settings(s, base=tmp_path)
     s2 = load_settings(base=tmp_path)
     assert s2.small_model == "gemini-2.5-flash"
     assert s2.fallback_models == ["deepseek-chat", "gpt-4.1-mini"]
-    assert s2.eco_mode is True and s2.session_budget == 1.5 and s2.prune_at_tokens == 40_000
+    assert s2.eco_mode is False and s2.session_budget == 1.5 and s2.prune_at_tokens == 40_000
 
 
 def test_dedupe_reads_and_context_breakdown():

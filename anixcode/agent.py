@@ -304,13 +304,12 @@ class Agent:
         """Prune old tool outputs; summarize old turns if still too big (or if forced)."""
         before = compaction.estimate_tokens(session.messages)
         compaction.dedupe_reads(session.messages)
-        keep_turns = 1 if self.settings.eco_mode else 2
-        min_chars = 800 if self.settings.eco_mode else 1500
-        compaction.prune(session.messages, keep_turns=keep_turns, min_chars=min_chars)
+        min_chars = 1000 if self.settings.eco_mode else 1500
+        compaction.prune(session.messages, keep_turns=2, min_chars=min_chars)
         after = compaction.estimate_tokens(session.messages)
         summarized = False
         if force or after > self.window * compaction.COMPACT_AT * 0.75:
-            cut = compaction.split_point(session.messages, keep_turns=keep_turns)
+            cut = compaction.split_point(session.messages, keep_turns=2)
             if cut > 0:
                 head, tail = session.messages[:cut], session.messages[cut:]
                 summary = await self._summarize(head, session=session)
@@ -631,13 +630,12 @@ class Agent:
                 session.store.replace_messages(session)
 
         # Cheap micro-pruning for large-window models before hitting 80% full compaction
-        prune_cap = 24_000 if self.settings.eco_mode else int(self.settings.prune_at_tokens or 0)
+        prune_cap = 32_000 if self.settings.eco_mode else int(self.settings.prune_at_tokens or 0)
         cur_toks = self.context_tokens(session)
         if prune_cap > 0 and cur_toks > prune_cap and cur_toks <= limit:
             before = compaction.estimate_tokens(session.messages)
-            keep_turns = 1 if self.settings.eco_mode else 2
-            min_chars = 800 if self.settings.eco_mode else 1500
-            if compaction.prune(session.messages, keep_turns=keep_turns, min_chars=min_chars) > 0:
+            min_chars = 1000 if self.settings.eco_mode else 1500
+            if compaction.prune(session.messages, keep_turns=2, min_chars=min_chars) > 0:
                 after = compaction.estimate_tokens(session.messages)
                 session.last_prompt_tokens = 0
                 self._prompt_msg_count = 0

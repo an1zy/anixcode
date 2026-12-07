@@ -36,7 +36,7 @@ class Settings:
     reasoning_effort: str = ""  # "" | "low" | "medium" | "high"
     small_model: str = ""  # cheaper/faster model for subagent, /compact, /btw, and model:fast commands
     fallback_models: list[str] = field(default_factory=list)  # auto-failover models on 429/402/5xx
-    eco_mode: bool = False  # Token Saver mode: tighter tool caps, earlier pruning, fast helper model
+    eco_mode: bool = True  # Token Saver mode (on by default): tighter tool caps, earlier pruning, compact prompt
     session_budget: float = 0.0  # optional USD cap per session (0 = unlimited)
     prune_at_tokens: int = 55_000  # cheap micro-pruning threshold in tokens (0 = only at 80% window)
     command_allow: list[str] = field(default_factory=list)  # shell patterns always allowed (e.g. "pytest*")

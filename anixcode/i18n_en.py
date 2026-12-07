@@ -553,8 +553,9 @@ EN: dict[str, str] = {
         '\n  Tip: /compact shrinks history · /eco enables strict token saving',
     '\n⚡ модель переключена: {0} → {1} ({2})': '\n⚡ model switched: {0} → {1} ({2})',
     '  (кэш сэкономил {0})': '  (cache saved {0})',
-    'ECO включён: read ≤ 400 строк, bash ≤ 10k символов, ранний pruning (24k), дедупликация повторных чтений и компактный промпт.':
-        'ECO enabled: read ≤ 400 lines, bash ≤ 10k chars, early pruning (24k), read deduplication and compact prompt.',
+    'ECO включён: read ≤ 400 строк, bash ≤ 10k символов, ранний pruning (32k), дедупликация повторных чтений и компактный промпт.':
+        'ECO enabled: read ≤ 400 lines, bash ≤ 10k chars, early pruning (32k), read deduplication and compact prompt.',
+    'отключить режим экономии токенов (ECO)': 'disable token saver mode (ECO)',
     'MCP-тулы': 'MCP tools',
     'Rate-limit API': 'API rate limit',
     '[m1,m2|off]': '[m1,m2|off]',

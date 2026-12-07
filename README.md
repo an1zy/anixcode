@@ -127,7 +127,7 @@ The set follows Claude Code and OpenCode.
 | `/compact` | compress the history |
 | `/context` | visual breakdown of what occupies the context window (prompt, AGENTS.md, MCP, tools, chat) |
 | `/cost` / `/usage` | token & `$` usage, cache savings, 24h/7d history, API rate limits & live balance (DeepSeek/OpenRouter) |
-| `/eco [on\|off]` | Token Saver mode: tighter tool output caps, early pruning, read deduplication |
+| `/eco [on\|off]` | Token Saver mode (on by default): tighter tool output caps, early pruning, read deduplication |
 | `/budget [amount\|off]` | per-session USD spending cap (balance guard) |
 | `/smallmodel [name\|off]` | cheaper helper model for `subagent`, `/compact` and `/btw` (alias `/fast`) |
 | `/fallback [m1,m2\|off]` | automatic fallback models on `429`/`402`/`5xx` |

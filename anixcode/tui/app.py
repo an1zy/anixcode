@@ -290,7 +290,7 @@ class AnixApp(App):
             if self.settings.reasoning_effort:
                 model.append(f" ({self.settings.reasoning_effort})", style="dim")
             if self.settings.eco_mode:
-                model.append(" ECO", style="bold green")
+                model.append(" · eco", style="dim")
             model.append(f"  {pname}", style="dim")
         else:
             model = Text(tr("модель не подключена · ctrl+o"), style="dim")
@@ -1037,7 +1037,7 @@ class AnixApp(App):
         self._refresh_bars()
         if new:
             self._post_notice(Text(tr(
-                "ECO включён: read ≤ 400 строк, bash ≤ 10k символов, ранний pruning (24k), "
+                "ECO включён: read ≤ 400 строк, bash ≤ 10k символов, ранний pruning (32k), "
                 "дедупликация повторных чтений и компактный промпт."
             ), style="green"))
         else:
