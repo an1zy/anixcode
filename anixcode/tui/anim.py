@@ -219,7 +219,7 @@ class ActivityIndicator(Static):
         t = time.monotonic() - self._t_start
         moving = self.motion and not self.paused
         text = Text()
-        spin = "⏸" if self.paused else (SPINNER[int(t * 12) % len(SPINNER)] if moving else "●")
+        spin = "‖" if self.paused else (SPINNER[int(t * 12) % len(SPINNER)] if moving else "●")
         text.append(spin + " ", _style(self._gradient.at(t * 0.25), bold=True))
         label = self.phase[:60] + ("" if self.paused else "…")
         band = (t * 14) % (len(label) + 8) - 4  # shimmer running through the label

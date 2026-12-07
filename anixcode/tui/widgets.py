@@ -89,7 +89,7 @@ class AttachmentBar(Horizontal):
             self.display = False
             return
         chips = [
-            Chip(f" 🖼 {img.label()} × ", lambda idx=i: self._on_remove(idx), classes="chip img")
+            Chip(f" [img] {img.label()} × ", lambda idx=i: self._on_remove(idx), classes="chip img")
             for i, img in enumerate(images)
         ]
         await self.mount(*chips)
@@ -98,10 +98,10 @@ class AttachmentBar(Horizontal):
 
 def _mention_icon(item: str) -> str:
     if item.endswith("/"):
-        return "📁 "
+        return "/ "
     if is_image_path(item):
-        return "🖼 "
-    return "📄 "
+        return "@ "
+    return "· "
 
 
 class MentionList(OptionList):
@@ -281,7 +281,7 @@ class UserMessage(Static):
         if images:
             if text:
                 rich.append("\n")
-            rich.append("🖼 " + ", ".join(images), style="dim")
+            rich.append("[img] " + ", ".join(images), style="dim")
         super().__init__(rich)
 
 
@@ -366,7 +366,7 @@ class ReasoningBlock(Static):
     def append(self, chunk: str) -> None:
         self._think_text += chunk
         tail = " ".join(self._think_text[-300:].split())
-        self.update(Text(f"💭 {tail}"))
+        self.update(Text(f"· {tail}"))
 
     def finish(self) -> None:
         self._think_done = True
@@ -374,9 +374,9 @@ class ReasoningBlock(Static):
 
     def _render_done(self) -> None:
         if self._think_open:
-            self.update(Text(tr('💭 Размышления (свернуть)\n{0}', self._think_text.strip())))
+            self.update(Text(tr('Размышления (свернуть)\n{0}', self._think_text.strip())))
         else:
-            self.update(Text(tr('💭 Размышления · {0} символов (клик, чтобы развернуть)', len(self._think_text))))
+            self.update(Text(tr('Размышления · {0} символов (клик, чтобы развернуть)', len(self._think_text))))
 
     def on_click(self) -> None:
         if self._think_done:

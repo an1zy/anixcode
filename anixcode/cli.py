@@ -217,14 +217,14 @@ def cmd_run(args: argparse.Namespace) -> int:
                 elif isinstance(ev, GoalProgress):
                     print(f"\n· goal: {ev.status} ({ev.round}/{ev.max_rounds})", file=sys.stderr, flush=True)
                 elif isinstance(ev, ModelSwitched):
-                    print(tr("\n⚡ модель переключена: {0} → {1} ({2})", ev.old_model, ev.new_model, ev.reason), file=sys.stderr)
+                    print(tr("\n→ модель переключена: {0} → {1} ({2})", ev.old_model, ev.new_model, ev.reason), file=sys.stderr)
                 elif isinstance(ev, AgentError):
                     print(f"\n✗ {ev.message}", file=sys.stderr)
                     code = 1
                 elif isinstance(ev, Retrying):
                     print(tr('\n… повтор {0}/{1} через {2:.0f}с ({3})', ev.attempt, ev.max_attempts, ev.delay, ev.reason), file=sys.stderr)
                 elif isinstance(ev, Compacted):
-                    print(tr('\n🗜 история сжата: ~{0} → ~{1} токенов', ev.before, ev.after), file=sys.stderr)
+                    print(tr('\n· история сжата: ~{0} → ~{1} токенов', ev.before, ev.after), file=sys.stderr)
         finally:
             if agent.ctx.browser is not None:
                 await agent.ctx.browser.close()

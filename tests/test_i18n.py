@@ -25,10 +25,27 @@ def _fields(s: str) -> list:
 def test_every_string_has_an_english_translation():
     from anixcode.i18n_en import EN
 
-    missing = sorted(k for k in _tr_keys() if k not in EN)
+    keys = _tr_keys()
+    missing = sorted(k for k in keys if k not in EN)
     assert not missing, f"add to i18n_en.py: {missing[:5]}"
+    dead = sorted(k for k in EN if k not in keys)
+    assert not dead, f"remove unused keys from i18n_en.py: {dead[:5]}"
     broken = [k for k, v in EN.items() if _fields(k) != _fields(v)]
     assert not broken, f"placeholders differ: {broken[:3]}"
+
+
+def test_monochrome_ui_symbols():
+    import re
+
+    keep = set("✓✗⚠→←↑↓•·◆○◐↶↷↺⑂▎–…✎☐★")
+    emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u23E9-\u23FA\u2600-\u27BF\u2139]")
+    hits = []
+    for path in (ROOT / "anixcode").rglob("*.py"):
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            bad = [c for c in emoji_re.findall(line) if c not in keep]
+            if bad:
+                hits.append(f"{path.name}:{lineno} {''.join(bad)}")
+    assert not hits, f"non-monochrome symbols found: {hits[:5]}"
 
 
 def test_english_mode_works():

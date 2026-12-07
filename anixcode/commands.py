@@ -319,15 +319,15 @@ def session_markdown(title: str, model: str, messages: list[dict]) -> str:
             text = content_text(content).split("\n\nAttached by the user:")[0]
             n_imgs = content_image_count(content)
             if n_imgs:
-                badge = tr("🖼 *[изображений: {0}]*", n_imgs)
+                badge = tr("*[изображений: {0}]*", n_imgs)
                 text = f"{text}\n\n{badge}".strip()
-            lines += [tr("## 🧑 Вы"), "", text, ""]
+            lines += [tr("## Вы"), "", text, ""]
         elif role == "assistant":
             if content:
                 lines += ["## ◆ ANIX Code", "", str(content), ""]
             for call in m.get("tool_calls") or []:
                 fn = call.get("function", {})
-                lines += [f"> 🔧 `{fn.get('name')}` `{str(fn.get('arguments', ''))[:300]}`", ""]
+                lines += [f"> `{fn.get('name')}` `{str(fn.get('arguments', ''))[:300]}`", ""]
         elif role == "tool":
             out = str(content)
             lines += [tr("<details><summary>результат</summary>"), "", "```", out[:3000], "```", "", "</details>", ""]

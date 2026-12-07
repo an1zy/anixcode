@@ -3,11 +3,9 @@ from __future__ import annotations
 from ..i18n import tr
 
 import asyncio
-import sys
 from datetime import datetime
 from pathlib import Path
 
-from rich.syntax import Syntax
 from rich.text import Text
 from textual import on, work
 from textual.app import ComposeResult
@@ -578,7 +576,7 @@ class ProjectScreen(ModalScreen[str | None]):
                     yield OptionList(id="repos-list")
                 with TabPane(tr("Обзор"), id="tab-browse"):
                     with Horizontal(id="drive-row"):
-                        yield Button(tr("🏠 Домой"), id="drive-home", classes="drive")
+                        yield Button(tr("Домой"), id="drive-home", classes="drive")
                         for i, d in enumerate(self.drive_list):
                             yield Button(str(d).rstrip("\\/") or "/", id=f"drive-{i}", classes="drive")
                     yield FolderTree(str(Path.home()), id="folder-tree")

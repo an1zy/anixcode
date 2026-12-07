@@ -15,7 +15,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import OptionList, Static, TextArea
 
-from .. import __version__, commands, projects, providers
+from .. import commands, projects, providers
 from ..agent import (
     Agent, AgentError, Attached, Compacted, Compacting, GoalProgress, ModelSwitched, PermissionRequest, StepFinished,
     TodosUpdated, ToolFinished, ToolOutputDelta, ToolStarted,
@@ -206,7 +206,7 @@ class AnixApp(App):
             self.agent.tools = self.agent.tools | mcp.tools()
         # toasts, not chat notices: the agent may already be streaming an answer into the chat
         if mcp.servers:
-            self._notify_plain(tr("🔌 MCP подключены: {0}", ", ".join(f"{s.name} ({len(s.tools)})" for s in mcp.servers)),
+            self._notify_plain(tr("MCP подключены: {0}", ", ".join(f"{s.name} ({len(s.tools)})" for s in mcp.servers)),
                                timeout=3)
         for name, err in mcp.errors.items():
             self._notify_plain(tr("⚠ MCP {0}: {1}", name, err), severity="warning", timeout=8)
@@ -249,8 +249,8 @@ class AnixApp(App):
         self.settings.full_access = value
         save_settings(self.settings, self.config_base)
         self._refresh_bars()
-        self.notify(tr("🔓 Полный доступ: агент правит файлы и запускает команды без вопросов") if value
-                    else tr("🔒 Агент снова спрашивает разрешение"), timeout=3)
+        self.notify(tr("Полный доступ: агент правит файлы и запускает команды без вопросов") if value
+                    else tr("Агент снова спрашивает разрешение"), timeout=3)
 
     def action_toggle_access(self) -> None:
         self._set_full_access(not self.settings.full_access)
@@ -473,7 +473,7 @@ class AnixApp(App):
             added = self._add_images(loaded)
             if added:
                 names = ", ".join(img.name for img in loaded[:added])
-                self._notify_plain(tr("🖼 Прикреплено: {0}", names), timeout=3)
+                self._notify_plain(tr("Прикреплено: {0}", names), timeout=3)
 
     def action_paste_image(self, silent_if_empty: bool = False) -> None:
         if isinstance(self.screen, ModalScreen):
@@ -493,7 +493,7 @@ class AnixApp(App):
             added = self._add_images(imgs)
             if added:
                 names = ", ".join(img.name for img in imgs[:added])
-                self._notify_plain(tr("🖼 Вставлено из буфера: {0}", names), timeout=3)
+                self._notify_plain(tr("Вставлено из буфера: {0}", names), timeout=3)
 
         self.run_worker(go(), group="clipboard", exclusive=True)
 
@@ -505,7 +505,7 @@ class AnixApp(App):
         if arg.lower() in ("clear", "rm", "reset"):
             self._pending_images.clear()
             self._sync_attachments()
-            self._notify_plain(tr("🖼 Вложения очищены"), timeout=2)
+            self._notify_plain(tr("Вложения очищены"), timeout=2)
             return
         if paths := extract_pasted_image_paths(arg):
             self._attach_image_paths(paths)
@@ -608,7 +608,7 @@ class AnixApp(App):
         async def go() -> None:
             path = commands.append_memory(self.project_root, note)
             await self.query_one("#chat", VerticalScroll).mount(
-                Notice(tr('📝 Записал в {0}: {1}  (агент учтёт это в следующих ответах)', path.name, note)))
+                Notice(tr('Записал в {0}: {1}  (агент учтёт это в следующих ответах)', path.name, note)))
             self._scroll()
 
         self.run_worker(go())
@@ -662,8 +662,8 @@ class AnixApp(App):
         try:
             async for ev in stream:
                 if isinstance(ev, Attached):
-                    items = [*ev.paths, *(f"🖼 {name}" for name in ev.images)]
-                    await chat.mount(Notice(tr("📎 Прикреплено: ") + ", ".join(items)))
+                    items = [*ev.paths, *(f"[img] {name}" for name in ev.images)]
+                    await chat.mount(Notice(tr("Прикреплено: ") + ", ".join(items)))
                 if isinstance(ev, (ReasoningDelta, TextDelta)):
                     indicator.chars += len(ev.text)
                 if isinstance(ev, ReasoningDelta):
@@ -723,7 +723,7 @@ class AnixApp(App):
                     indicator.set_phase(tr('Повтор {0}/{1} через {2:.0f}с: {3}', ev.attempt, ev.max_attempts, ev.delay, ev.reason))
                 elif isinstance(ev, ModelSwitched):
                     await chat.mount(Notice(Text(
-                        tr("⚡ Авто-переключение модели: {0} → {1} ({2})", ev.old_model, ev.new_model, ev.reason),
+                        tr("→ Авто-переключение модели: {0} → {1} ({2})", ev.old_model, ev.new_model, ev.reason),
                         style="bold yellow",
                     )))
                     indicator.set_phase(tr("Модель: {0}", ev.new_model))
@@ -740,7 +740,7 @@ class AnixApp(App):
                 self._scroll()
         except asyncio.CancelledError:
             self._queued_prompts.clear()
-            await chat.mount(Notice(tr("⏹ Остановлено")))
+            await chat.mount(Notice(tr("Остановлено")))
         finally:
             indicator.stop()
             if assistant is not None:
@@ -1190,7 +1190,7 @@ class AnixApp(App):
             if res.deleted:
                 parts.append(tr("удалены созданные: {0}", ", ".join(res.deleted)))
             await self.query_one("#chat", VerticalScroll).mount(
-                Notice(Text(tr("⏪ Откат выполнен ({0})", "; ".join(parts)), style="yellow"))
+                Notice(Text(tr("↶ Откат выполнен ({0})", "; ".join(parts)), style="yellow"))
             )
             self._refresh_bars()
             self._scroll()
@@ -1280,7 +1280,7 @@ class AnixApp(App):
     @staticmethod
     def _compacted_text(ev: Compacted) -> str:
         how = tr("старые шаги свёрнуты в сводку") if ev.summarized else tr("убраны старые выводы команд")
-        return tr('🗜 История сжата: ~{0} → ~{1} токенов ({2})', _tokens(ev.before), _tokens(ev.after), how)
+        return tr('· История сжата: ~{0} → ~{1} токенов ({2})', _tokens(ev.before), _tokens(ev.after), how)
 
     def action_undo(self) -> None:
         if self._agent_busy or not self.agent:
@@ -1329,7 +1329,7 @@ class AnixApp(App):
         s = self.session
         git = "git" if projects.is_git_repo(self.project_root) else tr("не git")
         lines = Text()
-        lines.append(tr("ℹ Сводка\n"), style="bold")
+        lines.append(tr("Сводка\n"), style="bold")
         rows = [
             (tr("Проект"), f"{self.project_root}  ({git})"),
             (tr("Модель"), f"{providers.get(self.settings.provider, self.settings).name} · {self.settings.model}"
@@ -1373,7 +1373,7 @@ class AnixApp(App):
         path.write_text(commands.session_markdown(s.title, self.settings.model, s.messages), encoding="utf-8")
 
         async def go() -> None:
-            await self.query_one("#chat", VerticalScroll).mount(Notice(tr('💾 Сессия сохранена: {0}', path)))
+            await self.query_one("#chat", VerticalScroll).mount(Notice(tr('Сессия сохранена: {0}', path)))
             self._scroll()
 
         self.run_worker(go())
@@ -1387,7 +1387,7 @@ class AnixApp(App):
 
             from ..airpc import AirpcReporter
 
-            out = Text(tr("🩺 Проверка\n"), style="bold")
+            out = Text(tr("Проверка\n"), style="bold")
 
             def row(ok: bool | None, name: str, detail: str) -> None:
                 if ok is None:
@@ -1479,7 +1479,7 @@ class AnixApp(App):
             return
         if sub not in ("reload", "restart"):
             save_settings(self.settings, self.config_base)
-        self._notify_plain("🔌 " + note, timeout=3)
+        self._notify_plain(note, timeout=3)
         self.run_worker(self._start_mcp(), group="mcp", exclusive=True)
 
     def _mcp_name(self, rest: str) -> str:
@@ -1490,7 +1490,7 @@ class AnixApp(App):
         return name
 
     def _mcp_list(self) -> Text:
-        out = Text(tr("🔌 MCP-серверы\n"), style="bold")
+        out = Text(tr("MCP-серверы\n"), style="bold")
         rows = status_rows(self._effective_mcp_servers(), self.mcp)
         if not rows:
             out.append(tr("  Пока нет ни одного. Например:\n"), style="dim")
@@ -1521,7 +1521,7 @@ class AnixApp(App):
                         else tr("Нет подключённых MCP-серверов. Список: /mcp"), style="yellow")
         out = Text()
         for s in servers:
-            out.append(f"🔌 {s.name}", style="bold")
+            out.append(f"◆ {s.name}", style="bold")
             out.append(tr("  инструментов: {0}\n", len(s.tools)), style="dim")
             for t in s.tools:
                 desc = " ".join(str(t.get("description") or "").split())
@@ -1562,7 +1562,7 @@ class AnixApp(App):
                 return
             finally:
                 indicator.stop()
-            await chat.mount(Notice(self._compacted_text(result) if result else tr("🗜 Сжимать пока нечего.")))
+            await chat.mount(Notice(self._compacted_text(result) if result else tr("Сжимать пока нечего.")))
             self._refresh_bars()
             self._scroll()
 

@@ -36,7 +36,7 @@ class Session:
             raw = message.get("content", "")
             text = " ".join(content_text(raw).split())
             if not text and content_image_count(raw):
-                text = tr("🖼 Изображение")
+                text = tr("Изображение")
             self.title = text[:60] + ("…" if len(text) > 60 else "")
         self.updated = time.time()
         if self.store:

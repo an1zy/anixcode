@@ -348,8 +348,12 @@ def friendly_error(status: int, body: str, base_url: str) -> str:
     return f"{head}\n{detail}" if detail else head
 
 
-class LLMClient:
-    """Talks to /chat/completions. Needs ``httpx``."""
+class _BaseHTTPClient:
+    """Shared httpx client lifecycle, API-key rotation, and /models listing."""
+
+    _auth_header = "Authorization"
+    _auth_prefix = "Bearer "
+    _extra_headers: dict[str, str] = {}
 
     def __init__(self, base_url: str, api_key: str = "", timeout: float = 300.0,
                  reasoning_effort: str = "", api_keys: list[str] | None = None) -> None:
@@ -361,9 +365,9 @@ class LLMClient:
         self._keys: list[str] = [k for k in (api_keys or ([api_key] if api_key else [])) if k]
         self._key_idx = 0
         self.last_rate_limit: RateLimitInfo | None = None
-        headers: dict[str, str] = {"User-Agent": "anixcode"}
+        headers: dict[str, str] = {"User-Agent": "anixcode", **self._extra_headers}
         if self._keys:
-            headers["Authorization"] = f"Bearer {self._keys[0]}"
+            headers[self._auth_header] = f"{self._auth_prefix}{self._keys[0]}"
         self._http = httpx.AsyncClient(
             base_url=self.base_url, headers=headers,
             timeout=httpx.Timeout(connect=15.0, read=timeout, write=60.0, pool=15.0),
@@ -374,11 +378,31 @@ class LLMClient:
         if len(self._keys) <= 1:
             return False
         self._key_idx = (self._key_idx + 1) % len(self._keys)
-        self._http.headers["Authorization"] = f"Bearer {self._keys[self._key_idx]}"
+        self._http.headers[self._auth_header] = f"{self._auth_prefix}{self._keys[self._key_idx]}"
         return True
 
     async def aclose(self) -> None:
         await self._http.aclose()
+
+    async def fetch_balance(self, provider: str = "") -> BalanceInfo | None:
+        return None
+
+    async def list_models(self) -> list[str]:
+        try:
+            r = await self._http.get("models")
+        except self._httpx.HTTPError as e:
+            raise LLMError(tr('Не удаётся подключиться к {0}: {1}', self.base_url, e)) from e
+        if r.status_code >= 400:
+            raise LLMError(friendly_error(r.status_code, r.text, self.base_url))
+        try:
+            data = r.json().get("data", [])
+        except (ValueError, AttributeError):
+            return []
+        return sorted({m["id"] for m in data if isinstance(m, dict) and m.get("id")})
+
+
+class LLMClient(_BaseHTTPClient):
+    """Talks to /chat/completions. Needs ``httpx``."""
 
     async def fetch_balance(self, provider: str = "") -> BalanceInfo | None:
         """Fetch live API account balance for providers that expose a balance endpoint (DeepSeek, OpenRouter)."""
@@ -432,22 +456,9 @@ class LLMClient:
                     used_usd=float(usage) if usage is not None else None,
                     is_free_tier=is_free,
                 )
-        except Exception:
+        except (self._httpx.HTTPError, ValueError, TypeError, KeyError):
             return None
         return None
-
-    async def list_models(self) -> list[str]:
-        try:
-            r = await self._http.get("models")
-        except self._httpx.HTTPError as e:
-            raise LLMError(tr('Не удаётся подключиться к {0}: {1}', self.base_url, e)) from e
-        if r.status_code >= 400:
-            raise LLMError(friendly_error(r.status_code, r.text, self.base_url))
-        try:
-            data = r.json().get("data", [])
-        except (ValueError, AttributeError):
-            return []
-        return sorted({m["id"] for m in data if isinstance(m, dict) and m.get("id")})
 
     async def stream_chat(self, model: str, messages: list[dict[str, Any]],
                           tools: list[dict[str, Any]] | None = None
@@ -715,55 +726,12 @@ class AnthropicStreamParser:
         return Completion("".join(self._text), "".join(self._reasoning), calls, self._finish, usage)
 
 
-class AnthropicClient:
+class AnthropicClient(_BaseHTTPClient):
     """Native Anthropic Messages API client with automatic Prompt Caching and thinking support."""
 
-    def __init__(self, base_url: str, api_key: str = "", timeout: float = 300.0,
-                 reasoning_effort: str = "", api_keys: list[str] | None = None) -> None:
-        import httpx
-
-        self._httpx = httpx
-        self.base_url = base_url.rstrip("/") + "/"
-        self.reasoning_effort = reasoning_effort
-        self._keys: list[str] = [k for k in (api_keys or ([api_key] if api_key else [])) if k]
-        self._key_idx = 0
-        self.last_rate_limit: RateLimitInfo | None = None
-        headers = {
-            "anthropic-version": "2023-06-01",
-            "User-Agent": "anixcode",
-        }
-        if self._keys:
-            headers["x-api-key"] = self._keys[0]
-        self._http = httpx.AsyncClient(
-            base_url=self.base_url, headers=headers,
-            timeout=httpx.Timeout(connect=15.0, read=timeout, write=60.0, pool=15.0),
-        )
-
-    def _rotate_key(self) -> bool:
-        if len(self._keys) <= 1:
-            return False
-        self._key_idx = (self._key_idx + 1) % len(self._keys)
-        self._http.headers["x-api-key"] = self._keys[self._key_idx]
-        return True
-
-    async def aclose(self) -> None:
-        await self._http.aclose()
-
-    async def fetch_balance(self, provider: str = "") -> BalanceInfo | None:
-        return None
-
-    async def list_models(self) -> list[str]:
-        try:
-            r = await self._http.get("models")
-        except self._httpx.HTTPError as e:
-            raise LLMError(tr('Не удаётся подключиться к {0}: {1}', self.base_url, e)) from e
-        if r.status_code >= 400:
-            raise LLMError(friendly_error(r.status_code, r.text, self.base_url))
-        try:
-            data = r.json().get("data", [])
-        except (ValueError, AttributeError):
-            return []
-        return sorted({m["id"] for m in data if isinstance(m, dict) and m.get("id")})
+    _auth_header = "x-api-key"
+    _auth_prefix = ""
+    _extra_headers = {"anthropic-version": "2023-06-01"}
 
     async def stream_chat(self, model: str, messages: list[dict[str, Any]],
                           tools: list[dict[str, Any]] | None = None

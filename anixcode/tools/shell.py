@@ -96,7 +96,7 @@ class BashTool(Tool):
             msg = f"Command timed out after {timeout}s and was stopped."
             if partial.strip():
                 msg = partial.rstrip() + f"\n\n[{msg}]"
-            return ToolResult(msg, title=f"⏱ {timeout}s", error=True)
+            return ToolResult(msg, title=f"timeout {timeout}s", error=True)
         except asyncio.CancelledError:
             await _kill(proc)
             raise
