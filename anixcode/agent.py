@@ -18,9 +18,12 @@ from .checkpoints import Checkpoints
 from .danger import check_command, match_command_pattern, sensitive_file_reason
 from .i18n import tr
 from .images import MAX_IMAGES_PER_MESSAGE, ImageAttachment, build_user_content
-from .llm import Completion, LLMError, ReasoningDelta, Retrying, TextDelta, ToolCall, is_context_overflow
+from .llm import (
+    Completion, LLMError, ReasoningDelta, Retrying, TextDelta, ToolCall, Usage, estimate_cost, format_cost,
+    is_context_overflow,
+)
 from .mentions import expand_image_mentions, expand_mentions
-from .prompts import BTW_PROMPT, system_prompt
+from .prompts import BTW_PROMPT, project_rules, skills_section, system_prompt
 from .settings import Settings, load_project_hooks
 from .storage import Session
 from .tools import Tool, ToolContext, ToolError, ToolResult, default_tools
@@ -126,8 +129,25 @@ class UndoResult:
     deleted: list[str]
 
 
+@dataclass
+class RewindResult:
+    turns_reverted: int
+    messages_removed: int
+    restored: list[str]
+    deleted: list[str]
+
+
+@dataclass
+class ModelSwitched:
+    old_model: str
+    new_model: str
+    reason: str
+
+
+FAILOVER_STATUSES = frozenset({402, 429, 500, 502, 503, 504, 529})
+
 AgentEvent = (
-    Attached | TextDelta | ReasoningDelta | Retrying | ToolStarted | ToolOutputDelta | ToolFinished
+    Attached | TextDelta | ReasoningDelta | Retrying | ModelSwitched | ToolStarted | ToolOutputDelta | ToolFinished
     | TodosUpdated | GoalProgress | StepFinished | Done | AgentError | Compacting | Compacted
 )
 AskPermission = Callable[[PermissionRequest], Awaitable[Decision]]
@@ -166,22 +186,25 @@ class SubagentTool(Tool):
         if not task:
             raise ToolError("Parameter 'task' is required.")
         read_tools = {k: v for k, v in self._parent.tools.items() if v.kind == "read" and k != "subagent"}
+        sub_model = self._parent.fast_model
         sub_settings = Settings(
             provider=self._parent.settings.provider,
-            model=self._parent.settings.model,
+            model=sub_model,
+            small_model=self._parent.settings.small_model,
+            eco_mode=self._parent.settings.eco_mode,
             max_steps=15 if self._parent.settings.max_steps <= 0 else min(15, self._parent.settings.max_steps),
             context_window=self._parent.settings.context_window,
             protect_secrets=self._parent.settings.protect_secrets,
             full_access=self._parent.settings.full_access,
         )
         sub_agent = Agent(
-            self._parent.client, self._parent.model, ctx.root, sub_settings,
+            self._parent.client, sub_model, ctx.root, sub_settings,
             ask=self._parent.ask, tools=read_tools, provider=self._parent.provider,
             is_subagent=True,
         )
         sub_agent.mode = "plan"
         sub_agent.ctx.browser = ctx.browser
-        sub_session = Session(id="subagent", cwd=str(ctx.root), model=self._parent.model)
+        sub_session = Session(id="subagent", cwd=str(ctx.root), model=sub_model)
         chunks: list[str] = []
         steps = 0
         error_msg = ""
@@ -194,10 +217,19 @@ class SubagentTool(Tool):
                 error_msg = ev.message
         if sub_agent.ctx.browser is not None and ctx.browser is None:
             ctx.browser = sub_agent.ctx.browser
+        # Fold subagent token/cost usage into parent session so /cost and /budget stay accurate
+        parent_session = self._parent._active_session
+        if parent_session is not None:
+            parent_session.tokens_in += sub_session.tokens_in
+            parent_session.tokens_out += sub_session.tokens_out
+            parent_session.tokens_cached += sub_session.tokens_cached
+            parent_session.tokens_cache_write += sub_session.tokens_cache_write
+            parent_session.cost_usd += sub_session.cost_usd
         if error_msg and not chunks:
             return ToolResult(f"Subagent error: {error_msg}", title=tr("ошибка"), error=True)
         out = "".join(chunks).strip() or "(subagent returned no text)"
-        return ToolResult(truncate(out, limit=18_000), title=tr("{0} шагов", steps))
+        limit = 10_000 if self._parent.settings.eco_mode else 18_000
+        return ToolResult(truncate(out, limit=limit), title=tr("{0} шагов", steps))
 
 
 class Agent:
@@ -220,9 +252,37 @@ class Agent:
         self._always: set[str] = set()  # kinds or sensitive paths approved for this session
         self.reporter = reporter or AirpcReporter(enabled=False)
         self._checkpoints: dict[str, Checkpoints] = {}
+        self._turn_history: dict[str, list[tuple[int, int]]] = {}  # session_id -> [(user_msg_idx, checkpoint_turn)]
+        self._active_session: Session | None = None
         self.last_args: dict[str, Any] = {}  # arguments of the tool call being started (for the UI)
         self.active_goal: str = ""
         self._prompt_msg_count: int = 0  # len(session.messages) when last_prompt_tokens was measured
+
+    @property
+    def fast_model(self) -> str:
+        """Cheaper/faster helper model when configured, otherwise the main model."""
+        return self.settings.small_model.strip() or self.model
+
+    @staticmethod
+    def _record_usage(session: Session, model: str, usage: Usage | None) -> None:
+        if usage is None:
+            return
+        session.tokens_in += usage.prompt
+        session.tokens_out += usage.completion
+        session.tokens_cached += usage.cached
+        session.tokens_cache_write += usage.cache_write
+        step_cost = estimate_cost(model, usage.prompt, usage.completion, usage.cached, usage.cache_write)
+        if step_cost is not None:
+            session.cost_usd += step_cost
+
+    def context_report(self, session: Session) -> dict[str, Any]:
+        """Detailed token breakdown by category for /context."""
+        sys_txt = system_prompt(self.ctx.root, self.mode, goal=self.active_goal, eco=self.settings.eco_mode)
+        rules_txt = project_rules(self.ctx.root) + skills_section(self.ctx.root)
+        return compaction.context_breakdown(
+            session.messages, system_text=sys_txt, rules_text=rules_txt,
+            tool_schemas=self.tool_schemas(), window=self.window,
+        )
 
     # -- context window --------------------------------------------------------------
     @property
@@ -243,14 +303,17 @@ class Agent:
     async def compact(self, session: Session, force: bool = False) -> Compacted | None:
         """Prune old tool outputs; summarize old turns if still too big (or if forced)."""
         before = compaction.estimate_tokens(session.messages)
-        compaction.prune(session.messages)
+        compaction.dedupe_reads(session.messages)
+        keep_turns = 1 if self.settings.eco_mode else 2
+        min_chars = 800 if self.settings.eco_mode else 1500
+        compaction.prune(session.messages, keep_turns=keep_turns, min_chars=min_chars)
         after = compaction.estimate_tokens(session.messages)
         summarized = False
         if force or after > self.window * compaction.COMPACT_AT * 0.75:
-            cut = compaction.split_point(session.messages)
+            cut = compaction.split_point(session.messages, keep_turns=keep_turns)
             if cut > 0:
                 head, tail = session.messages[:cut], session.messages[cut:]
-                summary = await self._summarize(head)
+                summary = await self._summarize(head, session=session)
                 session.messages[:] = compaction.rebuild(summary, tail)
                 summarized = True
                 after = compaction.estimate_tokens(session.messages)
@@ -262,14 +325,17 @@ class Agent:
             session.store.replace_messages(session)
         return Compacted(before, after, summarized)
 
-    async def _summarize(self, head: list[dict[str, Any]]) -> str:
+    async def _summarize(self, head: list[dict[str, Any]], session: Session | None = None) -> str:
         text = compaction.transcript(head, max_chars=int(self.window * 3 * 0.6))
         messages = [{"role": "system", "content": compaction.SUMMARIZE_PROMPT},
                     {"role": "user", "content": f"Conversation to summarize:\n\n{text}"}]
+        helper_model = self.fast_model
         result = ""
-        async for ev in self.client.stream_chat(self.model, messages, None):
+        async for ev in self.client.stream_chat(helper_model, messages, None):
             if isinstance(ev, Completion):
                 result = ev.text
+                if session is not None:
+                    self._record_usage(session, helper_model, ev.usage)
         if not result.strip():
             raise LLMError(tr("Не удалось сжать историю: модель вернула пустую сводку."))
         return result
@@ -286,7 +352,7 @@ class Agent:
                                                 f"{', '.join(rel[0] + rel[1])}. Re-read them before editing.]"})
         return UndoResult(*rel)
 
-    # -- undo ------------------------------------------------------------------------
+    # -- undo / rewind ---------------------------------------------------------------
     def checkpoints(self, session: Session) -> Checkpoints:
         if session.id not in self._checkpoints:
             self._checkpoints[session.id] = Checkpoints(session)
@@ -306,6 +372,37 @@ class Agent:
         session.add({"role": "user", "content": note})
         return UndoResult(*rel)
 
+    def rewind(self, session: Session, turns_back: int = 1) -> RewindResult | None:
+        """Revert the last ``turns_back`` user turns from conversation history AND undo their file edits."""
+        starts = compaction._user_turn_starts(session.messages)
+        if not starts or turns_back < 1:
+            return None
+        actual = min(turns_back, len(starts))
+        cut = starts[-actual]
+        removed = len(session.messages) - cut
+        del session.messages[cut:]
+        session.last_prompt_tokens = 0
+        self._prompt_msg_count = 0
+        if session.store:
+            session.store.replace_messages(session)
+
+        restored_paths: list[Path] = []
+        deleted_paths: list[Path] = []
+        history = self._turn_history.get(session.id, [])
+        affected = [turn_id for msg_idx, turn_id in history if msg_idx >= cut]
+        if affected:
+            min_turn = min(affected)
+            restored_paths, deleted_paths = self.checkpoints(session).undo_since(min_turn)
+            self._turn_history[session.id] = [(mi, tid) for mi, tid in history if mi < cut]
+        for p in (*restored_paths, *deleted_paths):
+            self.ctx.read_files.pop(p, None)
+        return RewindResult(
+            turns_reverted=actual,
+            messages_removed=removed,
+            restored=[self.ctx.rel(p) for p in restored_paths],
+            deleted=[self.ctx.rel(p) for p in deleted_paths],
+        )
+
     def tool_schemas(self) -> list[dict[str, Any]]:
         return [t.schema() for t in self.tools.values() if self.mode == "build" or t.kind == "read"]
 
@@ -321,9 +418,13 @@ class Agent:
             *snapshot,
             {"role": "user", "content": f"[Side question /btw]: {question}"},
         ]
+        helper_model = self.fast_model
         try:
-            async for ev in self.client.stream_chat(self.model, messages, None):
+            async for ev in self.client.stream_chat(helper_model, messages, None):
                 if isinstance(ev, Completion):
+                    self._record_usage(session, helper_model, ev.usage)
+                    if session.store:
+                        session.store.touch(session)
                     yield Done()
                     return
                 yield ev
@@ -367,7 +468,8 @@ class Agent:
 
     # -- normal turn -----------------------------------------------------------------
     async def run(self, session: Session, user_text: str,
-                  images: list[ImageAttachment] | None = None) -> AsyncIterator[AgentEvent]:
+                  images: list[ImageAttachment] | None = None,
+                  model_override: str = "") -> AsyncIterator[AgentEvent]:
         content_str, attached = expand_mentions(user_text, self.ctx)
         mentioned_imgs, mentioned_img_names = expand_image_mentions(user_text, self.ctx)
         all_images: list[ImageAttachment] = []
@@ -380,26 +482,50 @@ class Agent:
             all_images.append(img)
             if len(all_images) >= MAX_IMAGES_PER_MESSAGE:
                 break
+        user_msg_idx = len(session.messages)
         session.add({"role": "user", "content": build_user_content(content_str, all_images)})
         if attached or mentioned_img_names:
             yield Attached(attached, mentioned_img_names)
         cps = self.checkpoints(session)
         turn = cps.new_turn()
+        self._turn_history.setdefault(session.id, []).append((user_msg_idx, turn))
         self.ctx.before_write = lambda p: cps.snapshot(turn, p)
-        self.reporter.send("start", model=self.model, provider=self.provider)
+        self.ctx.eco_mode = self.settings.eco_mode
+        active_model = self.model
+        if model_override:
+            ov = model_override.strip()
+            active_model = self.fast_model if ov.lower() in ("fast", "small") else ov
+        prev_session = self._active_session
+        self._active_session = session
+        self.reporter.send("start", model=active_model, provider=self.provider)
         try:
-            async for event in self._loop(session):
+            async for event in self._loop(session, active_model=active_model):
                 yield event
         finally:
-            self.reporter.send("end", model=self.model, tokens=session.tokens_out or None)
+            self._active_session = prev_session
+            self.reporter.send("end", model=active_model, tokens=session.tokens_out or None)
 
-    async def _loop(self, session: Session) -> AsyncIterator[AgentEvent]:
-        system = {"role": "system", "content": system_prompt(self.ctx.root, self.mode, goal=self.active_goal)}
+    async def _loop(self, session: Session, active_model: str = "") -> AsyncIterator[AgentEvent]:
+        self.ctx.eco_mode = self.settings.eco_mode
+        cur_model = active_model or self.model
+        tried_models: set[str] = {cur_model}
+        system = {"role": "system", "content": system_prompt(
+            self.ctx.root, self.mode, goal=self.active_goal, eco=self.settings.eco_mode,
+        )}
         overflow_retried = False
         gave_up = False  # compaction could not shrink the history: don't retry every step
         step = 0
         while self.settings.max_steps <= 0 or step < self.settings.max_steps:
             step += 1
+            # Hard session USD budget guard
+            budget = float(self.settings.session_budget or 0.0)
+            if budget > 0 and session.cost_usd >= budget:
+                yield AgentError(tr(
+                    "Достигнут бюджет сессии: {0} из {1}. Увеличьте: /budget <сумма> или /budget off",
+                    format_cost(session.cost_usd) or f"${session.cost_usd:.4f}",
+                    f"${budget:.2f}",
+                ))
+                return
             limit = self.window * compaction.COMPACT_AT
             try:
                 gave_up, compact_events = await self._maybe_compact(session, limit, gave_up)
@@ -414,7 +540,7 @@ class Agent:
             text_so_far: list[str] = []
             last_report = 0.0
             try:
-                async for ev in self.client.stream_chat(self.model, messages, self.tool_schemas()):
+                async for ev in self.client.stream_chat(cur_model, messages, self.tool_schemas()):
                     if isinstance(ev, Completion):
                         completion = ev
                         continue
@@ -423,7 +549,7 @@ class Agent:
                     if time.monotonic() - last_report > 2:
                         last_report = time.monotonic()
                         approx = sum(map(len, text_so_far)) // 4
-                        self.reporter.send("progress", model=self.model, tokens=session.tokens_out + approx)
+                        self.reporter.send("progress", model=cur_model, tokens=session.tokens_out + approx)
                     yield ev
             except LLMError as e:
                 if is_context_overflow(e) and not overflow_retried and not text_so_far:
@@ -437,6 +563,19 @@ class Agent:
                     if result:
                         yield result
                         continue
+                # Automatic model failover on 402/429/5xx if fallback_models are configured
+                if e.status in FAILOVER_STATUSES and not text_so_far:
+                    nxt = next((m for m in self.settings.fallback_models if m and m not in tried_models), None)
+                    if nxt is not None:
+                        old_m = cur_model
+                        cur_model = nxt
+                        tried_models.add(nxt)
+                        reason = tr("лимит (429)") if e.status == 429 else (
+                            tr("баланс (402)") if e.status == 402 else tr("ошибка {0}", e.status)
+                        )
+                        yield ModelSwitched(old_m, cur_model, reason)
+                        step -= 1
+                        continue
                 yield AgentError(str(e))
                 return
             except asyncio.CancelledError:
@@ -447,9 +586,7 @@ class Agent:
                 yield AgentError(tr("Модель ничего не ответила."))
                 return
             if completion.usage:
-                session.tokens_in += completion.usage.prompt
-                session.tokens_out += completion.usage.completion
-                session.tokens_cached += completion.usage.cached
+                self._record_usage(session, cur_model, completion.usage)
                 if completion.usage.prompt > 0:
                     session.last_prompt_tokens = completion.usage.prompt
                     self._prompt_msg_count = len(session.messages)
@@ -485,6 +622,29 @@ class Agent:
         yield AgentError(tr('Агент сделал {0} шагов и остановился. Напишите «продолжай».', self.settings.max_steps))
 
     async def _maybe_compact(self, session: Session, limit: float, gave_up: bool) -> tuple[bool, list[AgentEvent]]:
+        # Always deduplicate superseded read() results (free, zero API calls)
+        deduped = compaction.dedupe_reads(session.messages)
+        if deduped > 0:
+            session.last_prompt_tokens = 0
+            self._prompt_msg_count = 0
+            if session.store:
+                session.store.replace_messages(session)
+
+        # Cheap micro-pruning for large-window models before hitting 80% full compaction
+        prune_cap = 24_000 if self.settings.eco_mode else int(self.settings.prune_at_tokens or 0)
+        cur_toks = self.context_tokens(session)
+        if prune_cap > 0 and cur_toks > prune_cap and cur_toks <= limit:
+            before = compaction.estimate_tokens(session.messages)
+            keep_turns = 1 if self.settings.eco_mode else 2
+            min_chars = 800 if self.settings.eco_mode else 1500
+            if compaction.prune(session.messages, keep_turns=keep_turns, min_chars=min_chars) > 0:
+                after = compaction.estimate_tokens(session.messages)
+                session.last_prompt_tokens = 0
+                self._prompt_msg_count = 0
+                if session.store:
+                    session.store.replace_messages(session)
+                return gave_up, [Compacted(before, after, summarized=False)]
+
         if gave_up or self.context_tokens(session) <= limit:
             return gave_up, []
         events: list[AgentEvent] = [Compacting()]

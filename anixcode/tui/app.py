@@ -17,18 +17,20 @@ from textual.widgets import OptionList, Static, TextArea
 
 from .. import __version__, commands, projects, providers
 from ..agent import (
-    Agent, AgentError, Attached, Compacted, Compacting, GoalProgress, PermissionRequest, StepFinished,
+    Agent, AgentError, Attached, Compacted, Compacting, GoalProgress, ModelSwitched, PermissionRequest, StepFinished,
     TodosUpdated, ToolFinished, ToolOutputDelta, ToolStarted,
 )
 from ..airpc import AirpcReporter
 from ..browser import BrowserError, BrowserPage, HeadlessBrowser, playwright_available
+from ..compaction import _user_turn_starts
 from ..danger import check_command
 from ..images import (
     MAX_IMAGES_PER_MESSAGE, ImageAttachment, ImageError, content_image_count, content_text, extract_pasted_image_paths,
     load_image, read_clipboard_images,
 )
 from ..llm import (
-    AnthropicClient, LLMClient, LLMError, ReasoningDelta, Retrying, TextDelta, estimate_cost, format_cost, make_client,
+    AnthropicClient, LLMClient, LLMError, ReasoningDelta, Retrying, TextDelta, estimate_cache_savings, estimate_cost,
+    format_cost, make_client,
 )
 from ..mcp import McpError, McpManager, parse_add, status_rows
 from ..mentions import index_files, rank_paths
@@ -173,6 +175,7 @@ class AnixApp(App):
         self._llm_client = make_client(
             cred.base_url or p.base_url, cred.api_key,
             provider=self.settings.provider, reasoning_effort=self.settings.reasoning_effort,
+            api_keys=cred.all_keys(),
         )
         self.agent = Agent(self._llm_client, self.settings.model, self.project_root, self.settings, ask=self._ask_permission,
                            reporter=AirpcReporter(self.settings.airpc), provider=self.settings.provider,
@@ -286,6 +289,8 @@ class AnixApp(App):
             model = Text(self.settings.model, style="bold")
             if self.settings.reasoning_effort:
                 model.append(f" ({self.settings.reasoning_effort})", style="dim")
+            if self.settings.eco_mode:
+                model.append(" ECO", style="bold green")
             model.append(f"  {pname}", style="dim")
         else:
             model = Text(tr("модель не подключена · ctrl+o"), style="dim")
@@ -296,9 +301,17 @@ class AnixApp(App):
             usage.append(f"↑{_tokens(s.tokens_in)} ↓{_tokens(s.tokens_out)}", style="dim")
             if s.tokens_cached:
                 usage.append(f" · cache {_tokens(s.tokens_cached)}", style="green dim")
-            cost_str = format_cost(estimate_cost(self.settings.model, s.tokens_in, s.tokens_out, s.tokens_cached))
+            est_cost = s.cost_usd if s.cost_usd > 0 else estimate_cost(
+                self.settings.model, s.tokens_in, s.tokens_out, s.tokens_cached, s.tokens_cache_write,
+            )
+            cost_str = format_cost(est_cost)
             if cost_str:
                 usage.append(f" {cost_str}", style="dim")
+            if self.settings.session_budget > 0:
+                b_style = "bold red" if (est_cost or 0.0) >= self.settings.session_budget else "yellow dim"
+                usage.append(f"/${self.settings.session_budget:.2f}", style=b_style)
+        elif self.settings.session_budget > 0:
+            usage.append(f"cap ${self.settings.session_budget:.2f}", style="dim")
         if self.agent and s.messages:
             pct = int(self.agent.context_usage(s) * 100)
             if usage.plain:
@@ -552,35 +565,34 @@ class AnixApp(App):
                     and "$ARGUMENTS" in cmd.template and cmd.args_hint.startswith("<")):
                 self.notify(f"/{name} {cmd.args_hint}", severity="warning")
                 return
-            if self.agent.mode == "plan" and name in ("init", "commit", "test", "fix"):
+            if self.agent.mode == "plan" and (cmd.mode == "build" or (not cmd.mode and name in ("init", "commit", "test", "fix"))):
                 self.action_toggle_mode()  # these need Build mode
+            elif self.agent.mode == "build" and cmd.mode == "plan":
+                self.action_toggle_mode()
             images = list(self._pending_images)
             if images:
                 self._pending_images.clear()
                 self._sync_attachments()
             display = f"/{name}" + (f" {args}" if args else "") + f" · {cmd.description}"
-            self.run_agent(commands.render(cmd.template, args), display=display, images=images or None)
+            if "!`" in cmd.template:
+                async def _prep_and_run() -> None:
+                    rendered = await asyncio.to_thread(commands.render, cmd.template, args, self.project_root)
+                    self.run_agent(rendered, display=display, images=images or None, model_override=cmd.model)
+
+                self.run_worker(_prep_and_run())
+            else:
+                self.run_agent(commands.render(cmd.template, args), display=display, images=images or None,
+                               model_override=cmd.model)
             return
-        if cmd.action == "mcp":
-            self.action_mcp(args)
-            return
-        if cmd.action == "image":
-            self.action_image(args)
-            return
-        if cmd.action == "goal":
-            self.action_goal(args)
-            return
-        if cmd.action == "btw":
-            self.action_btw(args)
-            return
-        if cmd.action == "browser":
-            self.action_browser(args)
-            return
-        if cmd.action == "model":
-            self.action_model(args)
-            return
-        if cmd.action == "reasoning":
-            self.action_reasoning(args)
+        arg_actions = {
+            "mcp": self.action_mcp, "image": self.action_image, "goal": self.action_goal,
+            "btw": self.action_btw, "browser": self.action_browser, "model": self.action_model,
+            "reasoning": self.action_reasoning, "eco": self.action_eco, "budget": self.action_budget,
+            "smallmodel": self.action_small_model, "fallback": self.action_fallback,
+            "copy": self.action_copy, "fork": self.action_fork, "rewind": self.action_rewind,
+        }
+        if cmd.action in arg_actions:
+            arg_actions[cmd.action](args)
             return
         actions = {
             "help": self.action_help, "new": self.action_new_session, "sessions": self.action_sessions,
@@ -589,6 +601,7 @@ class AnixApp(App):
             "mode": self.action_toggle_mode, "permissions": self.action_toggle_access,
             "status": self.action_status, "export": self.action_export, "doctor": self.action_doctor,
             "language": self.action_language, "skills": self.action_skills,
+            "cost": self.action_cost, "context": self.action_context, "diff": self.action_diff,
             "exit": self.exit,
         }
         actions[cmd.action]()
@@ -629,7 +642,8 @@ class AnixApp(App):
     # -- the agent run -------------------------------------------------------------
     @work(exclusive=True, group="agent")
     async def run_agent(self, text: str, display: str | None = None,
-                        images: list[ImageAttachment] | None = None, goal_mode: bool = False) -> None:
+                        images: list[ImageAttachment] | None = None, goal_mode: bool = False,
+                        model_override: str = "") -> None:
         assert self.agent is not None
         chat = self.query_one("#chat", VerticalScroll)
         for w in chat.query("#welcome"):
@@ -646,7 +660,7 @@ class AnixApp(App):
         indicator.motion = self.settings.animations
         indicator.start()
         stream = self.agent.run_goal(self.session, text, images=images) if goal_mode else self.agent.run(
-            self.session, text, images=images)
+            self.session, text, images=images, model_override=model_override)
         try:
             async for ev in stream:
                 if isinstance(ev, Attached):
@@ -709,6 +723,13 @@ class AnixApp(App):
                     await chat.mount(ErrorMessage(ev.message))
                 elif isinstance(ev, Retrying):
                     indicator.set_phase(tr('Повтор {0}/{1} через {2:.0f}с: {3}', ev.attempt, ev.max_attempts, ev.delay, ev.reason))
+                elif isinstance(ev, ModelSwitched):
+                    await chat.mount(Notice(Text(
+                        tr("⚡ Авто-переключение модели: {0} → {1} ({2})", ev.old_model, ev.new_model, ev.reason),
+                        style="bold yellow",
+                    )))
+                    indicator.set_phase(tr("Модель: {0}", ev.new_model))
+                    self._refresh_bars()
                 elif isinstance(ev, Compacting):
                     if assistant is not None:
                         await assistant.finish()
@@ -891,6 +912,350 @@ class AnixApp(App):
             self._build_agent()
         self._refresh_bars()
         self.notify(tr("Уровень размышлений: {0}", val or tr("выкл")), timeout=3)
+
+    # -- /cost, /context, /eco, /budget, /smallmodel, /fallback, /diff, /copy, /fork, /rewind --
+    def action_cost(self) -> None:
+        async def go() -> None:
+            s = self.session
+            est = s.cost_usd if s.cost_usd > 0 else estimate_cost(
+                self.settings.model, s.tokens_in, s.tokens_out, s.tokens_cached, s.tokens_cache_write,
+            )
+            saved = estimate_cache_savings(self.settings.model, s.tokens_cached)
+            out = Text(tr("Расход и лимиты\n"), style="bold")
+
+            def row(label: str, value: str, style: str = "") -> None:
+                out.append(f"  {label:<16}", style="dim")
+                out.append(value + "\n", style=style)
+
+            tok_line = f"↑{_tokens(s.tokens_in)} ↓{_tokens(s.tokens_out)}"
+            if s.tokens_cached:
+                pct = int(s.tokens_cached * 100 / max(1, s.tokens_in))
+                tok_line += f" · cache {_tokens(s.tokens_cached)} ({pct}%)"
+            if s.tokens_cache_write:
+                tok_line += f" · write {_tokens(s.tokens_cache_write)}"
+            row(tr("Сессия токены"), tok_line)
+            cost_val = format_cost(est) or tr("н/д (локальная или неизвестный тариф)")
+            if saved and saved > 0:
+                cost_val += tr("  (кэш сэкономил {0})", format_cost(saved))
+            row(tr("Сессия стоимость"), cost_val, "green" if saved else "")
+            if self.settings.session_budget > 0:
+                row(tr("Бюджет сессии"), f"${self.settings.session_budget:.2f}",
+                    "red" if (est or 0.0) >= self.settings.session_budget else "yellow")
+
+            day = self.store.usage_summary(days=1)
+            week = self.store.usage_summary(days=7)
+            total = self.store.usage_summary(days=None)
+            row(tr("За 24 часа"), tr("{0} · {1} сессий · ↑{2} ↓{3}",
+                format_cost(day["cost_usd"]) or "$0", day["sessions"],
+                _tokens(day["tokens_in"]), _tokens(day["tokens_out"])))
+            row(tr("За 7 дней"), tr("{0} · {1} сессий · ↑{2} ↓{3}",
+                format_cost(week["cost_usd"]) or "$0", week["sessions"],
+                _tokens(week["tokens_in"]), _tokens(week["tokens_out"])))
+            row(tr("Всего в базе"), tr("{0} · {1} сессий",
+                format_cost(total["cost_usd"]) or "$0", total["sessions"]))
+
+            if self._llm_client is not None:
+                rl = getattr(self._llm_client, "last_rate_limit", None)
+                if rl and rl.has_data:
+                    parts = []
+                    if rl.remaining_requests is not None:
+                        parts.append(f"RPM {rl.remaining_requests}" + (f"/{rl.limit_requests}" if rl.limit_requests else ""))
+                    if rl.remaining_tokens is not None:
+                        parts.append(f"TPM {_tokens(rl.remaining_tokens)}" + (f"/{_tokens(rl.limit_tokens)}" if rl.limit_tokens else ""))
+                    row(tr("Rate-limit API"), " · ".join(parts), "cyan")
+                bal = await self._llm_client.fetch_balance(self.settings.provider)
+                if bal is not None:
+                    row(tr("Баланс {0}", bal.provider), bal.summary, "bold green")
+
+            if self.settings.small_model:
+                row(tr("Быстрая модель"), self.settings.small_model)
+            if self.settings.fallback_models:
+                row(tr("Резервные модели"), " → ".join(self.settings.fallback_models))
+            row(tr("Режим ECO"), tr("вкл (/eco off)") if self.settings.eco_mode else tr("выкл (/eco on)"))
+            await self.query_one("#chat", VerticalScroll).mount(Notice(out))
+            self._scroll()
+
+        self.run_worker(go())
+
+    def action_context(self) -> None:
+        if not self.agent:
+            self.action_connect()
+            return
+        rep = self.agent.context_report(self.session)
+        win = max(1, rep["window"])
+        tot = rep["total"]
+        pct = min(100, int(tot * 100 / win))
+        bar_len = 24
+        filled = min(bar_len, int(bar_len * pct / 100))
+        bar = "█" * filled + "░" * (bar_len - filled)
+
+        out = Text(tr("Разбивка контекста\n"), style="bold")
+        bar_style = "bold red" if pct >= 80 else "bold yellow" if pct >= 60 else "green"
+        out.append(f"  [{bar}] {pct}%  (~{_tokens(tot)} / ~{_tokens(win)})\n\n", style=bar_style)
+
+        rows = [
+            (tr("Системный промпт"), rep["system"]),
+            ("AGENTS.md + Skills", rep["rules"]),
+            (tr("Встроенные тулы"), rep["tools_builtin"]),
+            (tr("MCP-тулы"), rep["tools_mcp"]),
+            (tr("Сообщения (вы)"), rep["user"]),
+            (tr("Ответы модели"), rep["assistant"]),
+            (tr("Выводы тулов"), rep["tool_outputs"]),
+        ]
+        for label, toks in rows:
+            share = int(toks * 100 / max(1, tot)) if toks else 0
+            out.append(f"  {label:<20}", style="dim")
+            out.append(f"~{_tokens(toks):<8}", style="bold" if toks > 10_000 else "")
+            out.append(f"{share:>3}%\n", style="dim")
+        if rep["mcp_by_server"]:
+            out.append(tr("\n  MCP по серверам:\n"), style="dim")
+            for srv, stoks in sorted(rep["mcp_by_server"].items(), key=lambda x: x[1], reverse=True):
+                out.append(f"    • {srv:<16} ~{_tokens(stoks)}\n", style="dim")
+        if rep["top_tools"]:
+            out.append(tr("\n  Самые тяжёлые выводы тулов:\n"), style="dim")
+            for ttoks, tlabel in rep["top_tools"]:
+                if ttoks > 0:
+                    out.append(f"    • ~{_tokens(ttoks):<7} {tlabel}\n", style="dim")
+        out.append(tr("\n  Совет: /compact сожмёт историю · /eco включит жёсткую экономию токенов"), style="dim")
+        self._post_notice(out)
+
+    def action_eco(self, args: str = "") -> None:
+        val = args.strip().lower()
+        if not val:
+            new = not self.settings.eco_mode
+        elif val in ("on", "1", "true", "yes", "вкл"):
+            new = True
+        elif val in ("off", "0", "false", "no", "выкл"):
+            new = False
+        else:
+            self.notify(tr("Использование: /eco [on|off]"), severity="warning")
+            return
+        self.settings.eco_mode = new
+        save_settings(self.settings, self.config_base)
+        if self.agent:
+            self.agent.ctx.eco_mode = new
+        self._refresh_bars()
+        if new:
+            self._post_notice(Text(tr(
+                "ECO включён: read ≤ 400 строк, bash ≤ 10k символов, ранний pruning (24k), "
+                "дедупликация повторных чтений и компактный промпт."
+            ), style="green"))
+        else:
+            self.notify(tr("Режим ECO выключен"), timeout=2)
+
+    def action_budget(self, args: str = "") -> None:
+        raw = args.strip().lower().lstrip("$")
+        if not raw:
+            cur = f"${self.settings.session_budget:.2f}" if self.settings.session_budget > 0 else tr("без лимита")
+            self.notify(tr("Бюджет сессии: {0}. Задайте: /budget 1.50 или /budget off", cur), timeout=4)
+            return
+        if raw in ("off", "none", "0", "clear"):
+            self.settings.session_budget = 0.0
+            save_settings(self.settings, self.config_base)
+            self._refresh_bars()
+            self.notify(tr("Бюджет сессии снят"), timeout=3)
+            return
+        try:
+            amount = float(raw.replace(",", "."))
+            if amount <= 0:
+                raise ValueError
+        except ValueError:
+            self.notify(tr("Укажите сумму в USD, например: /budget 2.00 или /budget off"), severity="warning")
+            return
+        self.settings.session_budget = round(amount, 4)
+        save_settings(self.settings, self.config_base)
+        self._refresh_bars()
+        self.notify(tr("Бюджет сессии: ${0:.2f}", self.settings.session_budget), timeout=3)
+
+    def action_small_model(self, args: str = "") -> None:
+        val = args.strip()
+        if not val:
+            cur = self.settings.small_model or tr("не задана (используется основная)")
+            self.notify(tr("Быстрая модель: {0}. Задайте: /smallmodel <имя> или /smallmodel off", cur), timeout=4)
+            return
+        if val.lower() in ("off", "none", "clear"):
+            self.settings.small_model = ""
+            save_settings(self.settings, self.config_base)
+            self.notify(tr("Быстрая модель сброшена"), timeout=3)
+            return
+        self.settings.small_model = val
+        save_settings(self.settings, self.config_base)
+        self.notify(tr("Быстрая модель для сабагентов, /compact и /btw: {0}", val), timeout=4)
+
+    def action_fallback(self, args: str = "") -> None:
+        raw = args.strip()
+        if not raw:
+            cur = " → ".join(self.settings.fallback_models) or tr("не заданы")
+            self.notify(tr("Резервные модели (429/402/5xx): {0}. Задайте: /fallback m1,m2 или /fallback off", cur), timeout=5)
+            return
+        if raw.lower() in ("off", "none", "clear"):
+            self.settings.fallback_models = []
+            save_settings(self.settings, self.config_base)
+            self.notify(tr("Резервные модели очищены"), timeout=3)
+            return
+        models = [m.strip() for m in raw.replace(" ", ",").split(",") if m.strip()]
+        self.settings.fallback_models = models
+        save_settings(self.settings, self.config_base)
+        self.notify(tr("Резервные модели: {0}", " → ".join(models)), timeout=4)
+
+    def action_diff(self) -> None:
+        async def go() -> None:
+            import subprocess
+            if not projects.is_git_repo(self.project_root):
+                self._post_notice(Text(tr("Эта папка не является git-репозиторием."), style="yellow"))
+                return
+            st = await asyncio.to_thread(
+                subprocess.run, ["git", "status", "--short"], cwd=self.project_root,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            diff_u = await asyncio.to_thread(
+                subprocess.run, ["git", "diff"], cwd=self.project_root,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            diff_s = await asyncio.to_thread(
+                subprocess.run, ["git", "diff", "--staged"], cwd=self.project_root,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            status_txt = (st.stdout or "").strip()
+            combined = "\n".join(x.strip() for x in (diff_s.stdout, diff_u.stdout) if x and x.strip())
+            if not status_txt and not combined:
+                self._post_notice(Text(tr("Рабочее дерево чистое — изменений нет."), style="dim"))
+                return
+            out = Text(tr("git diff\n"), style="bold")
+            if status_txt:
+                out.append(status_txt + "\n\n", style="cyan")
+            lines = combined.splitlines()
+            shown = lines[:180]
+            for ln in shown:
+                if ln.startswith("+") and not ln.startswith("+++"):
+                    out.append(ln + "\n", style="green")
+                elif ln.startswith("-") and not ln.startswith("---"):
+                    out.append(ln + "\n", style="red")
+                elif ln.startswith("@@"):
+                    out.append(ln + "\n", style="cyan dim")
+                else:
+                    out.append(ln + "\n", style="dim")
+            if len(lines) > len(shown):
+                out.append(tr("… ещё {0} строк", len(lines) - len(shown)), style="dim")
+            await self.query_one("#chat", VerticalScroll).mount(Notice(out))
+            self._scroll()
+
+        self.run_worker(go())
+
+    def action_copy(self, args: str = "") -> None:
+        last_reply = next(
+            (str(m.get("content") or "") for m in reversed(self.session.messages)
+             if m.get("role") == "assistant" and isinstance(m.get("content"), str) and m.get("content").strip()),
+            "",
+        )
+        if not last_reply:
+            self.notify(tr("В сессии пока нет ответа модели."), severity="warning")
+            return
+        want_code = args.strip().lower() in ("code", "код")
+        payload = commands.extract_last_code_block(last_reply) if want_code else last_reply
+        if want_code and not payload:
+            self.notify(tr("В последнем ответе нет блока кода."), severity="warning")
+            return
+        assert payload is not None
+        ok = commands.copy_to_clipboard(payload)
+        if ok:
+            self.notify(tr("Скопировано в буфер ({0} симв.)", len(payload)), timeout=2)
+        else:
+            self.notify(tr("Не удалось скопировать в буфер обмена."), severity="warning")
+
+    def action_fork(self, args: str = "") -> None:
+        if self._agent_busy:
+            self.notify(tr("Сначала остановите агента (Esc)."), severity="warning")
+            return
+        if not self.session.messages:
+            self.notify(tr("Сессия пока пустая — нечего ветвить."), severity="warning")
+            return
+        forked = self.store.fork(self.session, title=args.strip())
+        self.session = forked
+        self._refresh_bars()
+        self._post_notice(Text(tr(
+            "⑂ Сессия разветвлена: «{0}» (исходная сохранена в /sessions)", forked.title
+        ), style="cyan"))
+
+    def action_rewind(self, args: str = "") -> None:
+        if self._agent_busy or not self.agent:
+            self.notify(tr("Сначала остановите агента (Esc)."), severity="warning")
+            return
+        raw = args.strip().lower()
+        starts = _user_turn_starts(self.session.messages)
+        if not starts:
+            self.notify(tr("Откатывать нечего: история пуста."), severity="warning")
+            return
+        if raw in ("list", "ls"):
+            out = Text(tr("Ходы текущей сессии (новейшие внизу):\n"), style="bold")
+            total = len(starts)
+            for idx, msg_i in enumerate(starts[-10:], start=max(1, total - 9)):
+                preview = " ".join(content_text(self.session.messages[msg_i].get("content")).split())[:72]
+                back = total - idx + 1
+                out.append(f"  /rewind {back:<2}  ", style="cyan")
+                out.append(preview + "\n", style="dim")
+            self._post_notice(out)
+            return
+        turns_back = 1
+        if raw:
+            try:
+                turns_back = max(1, int(raw))
+            except ValueError:
+                self.notify(tr("Использование: /rewind [число ходов|list]"), severity="warning")
+                return
+
+        async def go() -> None:
+            assert self.agent is not None
+            res = self.agent.rewind(self.session, turns_back=turns_back)
+            if res is None:
+                self.notify(tr("Откатывать нечего."), severity="warning")
+                return
+            await self._render_session_messages()
+            parts = [tr("ходов: {0}", res.turns_reverted), tr("сообщений: {0}", res.messages_removed)]
+            if res.restored:
+                parts.append(tr("восстановлено: {0}", ", ".join(res.restored)))
+            if res.deleted:
+                parts.append(tr("удалены созданные: {0}", ", ".join(res.deleted)))
+            await self.query_one("#chat", VerticalScroll).mount(
+                Notice(Text(tr("⏪ Откат выполнен ({0})", "; ".join(parts)), style="yellow"))
+            )
+            self._refresh_bars()
+            self._scroll()
+
+        self.run_worker(go())
+
+    async def _render_session_messages(self) -> None:
+        """Re-render current self.session.messages into #chat (used by _open_session and /rewind)."""
+        await self._reset_chat()
+        chat = self.query_one("#chat", VerticalScroll)
+        if not self.session.messages:
+            await chat.mount(self._welcome())
+            return
+        results = {m.get("tool_call_id"): m.get("content", "") for m in self.session.messages if m.get("role") == "tool"}
+        tools = self.agent.tools if self.agent else {}
+        for m in self.session.messages:
+            role = m.get("role")
+            if role == "user":
+                raw = m.get("content", "")
+                text = content_text(raw).split("\n\nAttached by the user:")[0]
+                n_imgs = content_image_count(raw)
+                img_labels = [tr("изображений: {0}", n_imgs)] if n_imgs else None
+                await chat.mount(UserMessage(text, images=img_labels))
+            elif role == "assistant":
+                if m.get("content"):
+                    await chat.mount(AssistantMessage(str(m["content"])))
+                for call in m.get("tool_calls") or []:
+                    fn = call.get("function", {})
+                    tool = tools.get(fn.get("name", ""))
+                    try:
+                        import json
+                        cargs: dict[str, Any] = json.loads(fn.get("arguments") or "{}")
+                    except ValueError:
+                        cargs = {}
+                    title = tool.title(cargs) if tool else fn.get("name", "?")
+                    card = ToolCard(fn.get("name", "?"), title, tool.kind if tool else "read")
+                    await chat.mount(card)
+                    card.finish(ToolResult(str(results.get(call.get("id"), ""))))
 
     # -- actions ---------------------------------------------------------------------
     def _warn_if_unsuitable(self) -> None:
@@ -1339,35 +1704,10 @@ class AnixApp(App):
         loaded = self.store.load(session_id)
         if not loaded:
             return
-        await self._reset_chat()
         self.session = loaded
-        chat = self.query_one("#chat", VerticalScroll)
-        results = {m.get("tool_call_id"): m.get("content", "") for m in loaded.messages if m.get("role") == "tool"}
-        tools = self.agent.tools if self.agent else {}
-        for m in loaded.messages:
-            role = m.get("role")
-            if role == "user":
-                raw = m.get("content", "")
-                text = content_text(raw).split("\n\nAttached by the user:")[0]
-                n_imgs = content_image_count(raw)
-                img_labels = [tr("изображений: {0}", n_imgs)] if n_imgs else None
-                await chat.mount(UserMessage(text, images=img_labels))
-            elif role == "assistant":
-                if m.get("content"):
-                    await chat.mount(AssistantMessage(str(m["content"])))
-                for call in m.get("tool_calls") or []:
-                    fn = call.get("function", {})
-                    tool = tools.get(fn.get("name", ""))
-                    try:
-                        import json
-                        args: dict[str, Any] = json.loads(fn.get("arguments") or "{}")
-                    except ValueError:
-                        args = {}
-                    title = tool.title(args) if tool else fn.get("name", "?")
-                    card = ToolCard(fn.get("name", "?"), title, tool.kind if tool else "read")
-                    await chat.mount(card)
-                    card.finish(ToolResult(str(results.get(call.get("id"), ""))))
-        await chat.mount(Notice(tr("↺ Сессия загружена. Продолжайте с того места, где остановились.")))
+        await self._render_session_messages()
+        await self.query_one("#chat", VerticalScroll).mount(
+            Notice(tr("↺ Сессия загружена. Продолжайте с того места, где остановились.")))
         self._refresh_bars()
         self._scroll()
 

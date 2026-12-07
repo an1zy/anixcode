@@ -11,13 +11,17 @@ from .i18n import tr
 
 import re
 import shlex
+import shutil
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 from .images import content_image_count, content_text
-from .tools.base import read_text
+from .tools.base import clean_shell_output, read_text, truncate
 
 NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
+_SHELL_INJECT_RE = re.compile(r"!`([^`\n]+)`")
 
 
 @dataclass(frozen=True)
@@ -28,6 +32,8 @@ class Command:
     template: str | None = None  # sent to the agent
     args_hint: str = ""
     source: str = "builtin"  # builtin | project | user
+    model: str = ""  # optional frontmatter override: "fast" | "small" | explicit model id
+    mode: str = ""  # optional frontmatter override: "plan" | "build"
 
     @property
     def takes_args(self) -> bool:
@@ -78,7 +84,26 @@ ACTIONS: tuple[Command, ...] = (
     Command("resume", tr("продолжить прошлую сессию"), action="sessions"),
     Command("undo", tr("откатить правки файлов из последнего ответа"), action="undo"),
     Command("redo", tr("вернуть то, что откатили /undo"), action="redo"),
+    Command("rewind", tr("откатить последние ходы: историю диалога и правки файлов"), action="rewind",
+            args_hint=tr("[n|list]")),
+    Command("fork", tr("разветвить текущую сессию в новую с сохранением контекста"), action="fork",
+            args_hint=tr("[название]")),
+    Command("diff", tr("показать незакоммиченный git diff без вызова модели"), action="diff"),
+    Command("copy", tr("скопировать последний ответ агента (или блок кода) в буфер"), action="copy",
+            args_hint="[code]"),
     Command("compact", tr("сжать историю, чтобы освободить контекст"), action="compact"),
+    Command("context", tr("разбивка контекста: промпт, AGENTS.md, MCP, тулы, чат"), action="context"),
+    Command("cost", tr("расход токенов и $, экономия кэша, баланс API и лимиты"), action="cost"),
+    Command("usage", tr("то же, что /cost"), action="cost"),
+    Command("eco", tr("режим экономии токенов и лимитов (Token Saver)"), action="eco",
+            args_hint="[on|off]"),
+    Command("budget", tr("лимит трат на сессию в USD (защита баланса)"), action="budget",
+            args_hint=tr("[сумма|off]")),
+    Command("smallmodel", tr("дешёвая модель для сабагентов, /compact и /btw"), action="smallmodel",
+            args_hint=tr("[имя|off]")),
+    Command("fast", tr("то же, что /smallmodel"), action="smallmodel", args_hint=tr("[имя|off]")),
+    Command("fallback", tr("резервные модели при 429/402/5xx"), action="fallback",
+            args_hint=tr("[m1,m2|off]")),
     Command("model", tr("быстро переключить модель текущего провайдера"), action="model", args_hint=tr("[имя]")),
     Command("connect", tr("подключить провайдера и API-ключ"), action="connect"),
     Command("project", tr("выбрать проект или склонировать репозиторий"), action="project"),
@@ -117,12 +142,20 @@ def _parse_file(path: Path, source: str) -> Command | None:
     except OSError:
         return None
     description = ""
+    model = ""
+    mode = ""
     m = re.match(r"^---\s*\n(.*?)\n---\s*\n", text, re.DOTALL)
     if m:
         for line in m.group(1).splitlines():
             key, _, value = line.partition(":")
-            if key.strip().lower() == "description":
-                description = value.strip().strip("\"'")
+            kl = key.strip().lower()
+            val = value.strip().strip("\"'")
+            if kl == "description":
+                description = val
+            elif kl == "model":
+                model = val
+            elif kl == "mode" and val.lower() in ("plan", "build"):
+                mode = val.lower()
         text = text[m.end():]
     text = text.strip()
     if not text:
@@ -131,7 +164,7 @@ def _parse_file(path: Path, source: str) -> Command | None:
         first = next((ln.strip("# ").strip() for ln in text.splitlines() if ln.strip()), "")
         description = first[:70]
     hint = tr("[аргументы]") if "$ARGUMENTS" in text or re.search(r"\$[1-9]", text) else ""
-    return Command(name, description, template=text, args_hint=hint, source=source)
+    return Command(name, description, template=text, args_hint=hint, source=source, model=model, mode=mode)
 
 
 def custom_commands(root: Path | None, config_dir: Path | None) -> list[Command]:
@@ -169,7 +202,28 @@ def parse(text: str) -> tuple[str, str]:
     return name.lower(), args.strip()
 
 
-def render(template: str, args: str) -> str:
+def _run_shell_snippet(cmd: str, root: Path, timeout: float = 10.0) -> str:
+    """Run a !`command` template injection locally before calling the LLM."""
+    try:
+        if sys.platform == "win32":
+            exe = shutil.which("pwsh") or "powershell"
+            prefix = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $ProgressPreference='SilentlyContinue'; "
+            argv = [exe, "-NoProfile", "-NonInteractive", "-Command", prefix + cmd]
+            extra = {"creationflags": subprocess.CREATE_NO_WINDOW}
+        else:
+            argv = [shutil.which("bash") or "/bin/sh", "-c", cmd]
+            extra = {}
+        res = subprocess.run(argv, cwd=root, capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=timeout, **extra)
+        out = clean_shell_output((res.stdout or "") + (res.stderr or "")).strip()
+        return truncate(out or "(no output)", limit=12_000)
+    except subprocess.TimeoutExpired:
+        return f"(command timed out after {int(timeout)}s: {cmd})"
+    except OSError as e:
+        return f"(command failed: {e})"
+
+
+def render(template: str, args: str, root: Path | None = None) -> str:
     try:
         words = shlex.split(args, posix=True) if args else []
     except ValueError:
@@ -177,9 +231,54 @@ def render(template: str, args: str) -> str:
     out = template.replace("$ARGUMENTS", args)
     for i in range(1, 10):
         out = out.replace(f"${i}", words[i - 1] if i <= len(words) else "")
+    if root is not None and "!`" in out:
+        out = _SHELL_INJECT_RE.sub(lambda m: _run_shell_snippet(m.group(1).strip(), root), out)
     if args and "$ARGUMENTS" not in template and not re.search(r"\$[1-9]", template):
         out += f"\n\n{args}"
     return re.sub(r"\n(Focus|Extra|Scope):[ \t]*$", "", out.rstrip(), flags=re.MULTILINE).rstrip()
+
+
+def extract_last_code_block(text: str) -> str | None:
+    """Return the contents of the last fenced markdown code block, or None."""
+    blocks = re.findall(r"```[^\n]*\n(.*?)```", text, re.DOTALL)
+    return blocks[-1].rstrip("\n") if blocks else None
+
+
+def copy_to_clipboard(text: str) -> bool:
+    """Copy plain text to the OS clipboard using standard system utilities (no extra deps)."""
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                 "[Console]::InputEncoding=[System.Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())"],
+                input=text.encode("utf-8"), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            return True
+        except (OSError, subprocess.SubprocessError):
+            try:
+                subprocess.run(["clip"], input=text.encode("utf-16-le"), check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+                return True
+            except (OSError, subprocess.SubprocessError):
+                return False
+    if sys.platform == "darwin":
+        try:
+            subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        except (OSError, subprocess.SubprocessError):
+            return False
+    for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
+        if shutil.which(cmd[0]):
+            try:
+                subprocess.run(cmd, input=text.encode("utf-8"), check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True
+            except (OSError, subprocess.SubprocessError):
+                continue
+    return False
 
 
 def suggest(prefix: str, commands: list[Command], limit: int = 10) -> list[Command]:

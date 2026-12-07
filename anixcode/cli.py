@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import __version__, providers
 from .agent import (
-    Agent, AgentError, Compacted, Done, GoalProgress, PermissionRequest, ToolFinished, ToolStarted,
+    Agent, AgentError, Compacted, Done, GoalProgress, ModelSwitched, PermissionRequest, ToolFinished, ToolStarted,
 )
 from .airpc import AirpcReporter
 from .images import ImageAttachment, ImageError, load_image
@@ -30,7 +30,8 @@ def _client(settings, auth) -> LLMClient | AnthropicClient:
     p = providers.get(settings.provider, settings)
     cred = auth.get(settings.provider, Credentials())
     return make_client(cred.base_url or p.base_url, cred.api_key,
-                       provider=settings.provider, reasoning_effort=settings.reasoning_effort)
+                       provider=settings.provider, reasoning_effort=settings.reasoning_effort,
+                       api_keys=cred.all_keys())
 
 
 def cmd_tui(args: argparse.Namespace) -> int:
@@ -109,6 +110,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         settings.provider = args.provider
     if getattr(args, "model", None):
         settings.model = args.model
+    if getattr(args, "small_model", None):
+        settings.small_model = args.small_model
+    if getattr(args, "eco", False):
+        settings.eco_mode = True
+    if getattr(args, "budget", None):
+        settings.session_budget = max(0.0, float(args.budget))
     if not settings.ready:
         print(tr("Сначала подключите модель: anixcode connect"), file=sys.stderr)
         return 2
@@ -128,6 +135,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         piped = sys.stdin.read()
         if piped.strip():
             prompt = f"{prompt}\n\n<stdin>\n{piped[:30_000]}\n</stdin>"
+    cmd_model_override = ""
     if prompt.startswith("/"):  # ready-made and own prompt commands work here too: anixcode run "/review"
         from . import commands
 
@@ -136,7 +144,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         if cmd is None or cmd.template is None:
             print(tr('Команда /{0} работает только в интерфейсе или не существует.', name), file=sys.stderr)
             return 2
-        prompt = commands.render(cmd.template, rest)
+        prompt = commands.render(cmd.template, rest, root=root)
+        cmd_model_override = cmd.model
 
     as_json = bool(getattr(args, "json", False))
     goal_mode = bool(getattr(args, "goal", False))
@@ -176,7 +185,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         agent.mode = "plan" if args.plan else "build"
         code = 0
         stream = agent.run_goal(session, prompt, images=images or None) if goal_mode else agent.run(
-            session, prompt, images=images or None)
+            session, prompt, images=images or None, model_override=cmd_model_override)
         try:
             async for ev in stream:
                 if as_json:
@@ -189,12 +198,15 @@ def cmd_run(args: argparse.Namespace) -> int:
                                   title=ev.result.title)
                     elif isinstance(ev, GoalProgress):
                         emit_json("goal", round=ev.round, max_rounds=ev.max_rounds, status=ev.status)
+                    elif isinstance(ev, ModelSwitched):
+                        emit_json("model_switched", old=ev.old_model, new=ev.new_model, reason=ev.reason)
                     elif isinstance(ev, AgentError):
                         emit_json("error", message=ev.message)
                         code = 1
                     elif isinstance(ev, Done):
                         emit_json("done", session_id=session.id, tokens_in=session.tokens_in,
-                                  tokens_out=session.tokens_out, tokens_cached=session.tokens_cached)
+                                  tokens_out=session.tokens_out, tokens_cached=session.tokens_cached,
+                                  cost_usd=round(session.cost_usd, 6))
                     continue
                 if isinstance(ev, TextDelta):
                     print(ev.text, end="", flush=True)
@@ -206,6 +218,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                     print(f"  ✗ {ev.result.output.splitlines()[0] if ev.result.output else ''}", file=sys.stderr)
                 elif isinstance(ev, GoalProgress):
                     print(f"\n· goal: {ev.status} ({ev.round}/{ev.max_rounds})", file=sys.stderr, flush=True)
+                elif isinstance(ev, ModelSwitched):
+                    print(tr("\n⚡ модель переключена: {0} → {1} ({2})", ev.old_model, ev.new_model, ev.reason), file=sys.stderr)
                 elif isinstance(ev, AgentError):
                     print(f"\n✗ {ev.message}", file=sys.stderr)
                     code = 1
@@ -246,6 +260,9 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("-v", "--verbose", action="store_true", help=tr("показывать размышления модели"))
         p.add_argument("--json", action="store_true", help=tr("выводить события в формате NDJSON (для скриптов/CI)"))
         p.add_argument("--model", default="", help=tr("переопределить модель для этого запуска"))
+        p.add_argument("--small-model", default="", help=tr("дешёвая модель для сабагентов и сжатия"))
+        p.add_argument("--eco", action="store_true", help=tr("режим экономии токенов (ECO)"))
+        p.add_argument("--budget", type=float, default=0.0, help=tr("лимит трат на запуск в USD"))
         p.add_argument("--provider", default="", help=tr("переопределить провайдера для этого запуска"))
         p.add_argument("--resume", default="", help=tr("продолжить сессию по её ID"))
         p.add_argument("-i", "--image", action="append", default=[], help=tr("прикрепить изображение (можно несколько)"))

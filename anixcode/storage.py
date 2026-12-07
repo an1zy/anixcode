@@ -26,6 +26,8 @@ class Session:
     messages: list[dict[str, Any]] = field(default_factory=list)
     store: Store | None = field(default=None, repr=False, compare=False)
     tokens_cached: int = 0
+    tokens_cache_write: int = 0
+    cost_usd: float = 0.0
     last_prompt_tokens: int = 0
 
     def add(self, message: dict[str, Any]) -> None:
@@ -53,7 +55,7 @@ class Store:
                 CREATE TABLE IF NOT EXISTS sessions (
                     id TEXT PRIMARY KEY, cwd TEXT, title TEXT, model TEXT,
                     created REAL, updated REAL, tokens_in INT DEFAULT 0, tokens_out INT DEFAULT 0,
-                    tokens_cached INT DEFAULT 0);
+                    tokens_cached INT DEFAULT 0, tokens_cache_write INT DEFAULT 0, cost_usd REAL DEFAULT 0.0);
                 CREATE TABLE IF NOT EXISTS messages (
                     session_id TEXT, idx INT, data TEXT, PRIMARY KEY (session_id, idx));
                 CREATE TABLE IF NOT EXISTS snapshots (
@@ -63,21 +65,42 @@ class Store:
             cols = {r[1] for r in self._db.execute("PRAGMA table_info(sessions)").fetchall()}
             if "tokens_cached" not in cols:
                 self._db.execute("ALTER TABLE sessions ADD COLUMN tokens_cached INT DEFAULT 0")
+            if "tokens_cache_write" not in cols:
+                self._db.execute("ALTER TABLE sessions ADD COLUMN tokens_cache_write INT DEFAULT 0")
+            if "cost_usd" not in cols:
+                self._db.execute("ALTER TABLE sessions ADD COLUMN cost_usd REAL DEFAULT 0.0")
 
     def create(self, cwd: str, model: str = "") -> Session:
         s = Session(id=uuid.uuid4().hex, cwd=cwd, model=model, store=self)
         self._save_session(s)
         return s
 
+    def fork(self, source: Session, title: str = "") -> Session:
+        """Clone an existing session's messages into a new independent session."""
+        fork_title = title.strip() or (f"Fork: {source.title}"[:64])
+        s = Session(
+            id=uuid.uuid4().hex,
+            cwd=source.cwd,
+            title=fork_title,
+            model=source.model,
+            messages=[json.loads(json.dumps(m)) for m in source.messages],
+            store=self,
+        )
+        self.replace_messages(s)
+        return s
+
     def _save_session(self, s: Session) -> None:
         with self._lock, self._db:
             self._db.execute(
-                "INSERT INTO sessions (id, cwd, title, model, created, updated, tokens_in, tokens_out, tokens_cached) "
-                "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                "INSERT INTO sessions (id, cwd, title, model, created, updated, tokens_in, tokens_out, "
+                "tokens_cached, tokens_cache_write, cost_usd) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
                 "title=excluded.title, model=excluded.model, updated=excluded.updated, "
                 "tokens_in=excluded.tokens_in, tokens_out=excluded.tokens_out, "
-                "tokens_cached=excluded.tokens_cached",
-                (s.id, s.cwd, s.title, s.model, s.created, s.updated, s.tokens_in, s.tokens_out, s.tokens_cached))
+                "tokens_cached=excluded.tokens_cached, tokens_cache_write=excluded.tokens_cache_write, "
+                "cost_usd=excluded.cost_usd",
+                (s.id, s.cwd, s.title, s.model, s.created, s.updated, s.tokens_in, s.tokens_out,
+                 s.tokens_cached, s.tokens_cache_write, s.cost_usd))
 
     def append(self, s: Session, message: dict[str, Any]) -> None:
         with self._lock, self._db:
@@ -112,11 +135,51 @@ class Store:
         with self._lock, self._db:
             self._db.execute("DELETE FROM snapshots WHERE session_id = ? AND turn = ?", (session_id, turn))
 
+    def snapshot_turns_since(self, session_id: str, min_turn: int) -> list[tuple[int, list[tuple[str, bool, bytes]]]]:
+        """Return all snapshot turns >= min_turn in reverse chronological order (newest first)."""
+        with self._lock:
+            turns = [
+                r[0] for r in self._db.execute(
+                    "SELECT DISTINCT turn FROM snapshots WHERE session_id = ? AND turn >= ? ORDER BY turn DESC",
+                    (session_id, min_turn),
+                ).fetchall()
+            ]
+            out: list[tuple[int, list[tuple[str, bool, bytes]]]] = []
+            for turn in turns:
+                files = self._db.execute(
+                    "SELECT path, existed, content FROM snapshots WHERE session_id = ? AND turn = ?",
+                    (session_id, turn),
+                ).fetchall()
+                out.append((turn, [(p, bool(e), c) for p, e, c in files]))
+        return out
+
+    def usage_summary(self, days: int | None = None) -> dict[str, Any]:
+        """Aggregate token and cost usage across sessions (optionally restricted to last ``days`` days)."""
+        q = ("SELECT COUNT(*), COALESCE(SUM(tokens_in),0), COALESCE(SUM(tokens_out),0), "
+             "COALESCE(SUM(tokens_cached),0), COALESCE(SUM(tokens_cache_write),0), COALESCE(SUM(cost_usd),0.0) "
+             "FROM sessions")
+        params: tuple[Any, ...] = ()
+        if days is not None:
+            since = time.time() - days * 86400
+            q += " WHERE updated >= ?"
+            params = (since,)
+        with self._lock:
+            row = self._db.execute(q, params).fetchone()
+        return {
+            "sessions": int(row[0] or 0),
+            "tokens_in": int(row[1] or 0),
+            "tokens_out": int(row[2] or 0),
+            "tokens_cached": int(row[3] or 0),
+            "tokens_cache_write": int(row[4] or 0),
+            "cost_usd": float(row[5] or 0.0),
+        }
+
     def touch(self, s: Session) -> None:
         self._save_session(s)
 
     def list(self, cwd: str | None = None, limit: int = 50) -> list[Session]:
-        q = "SELECT id, cwd, title, model, created, updated, tokens_in, tokens_out, tokens_cached FROM sessions"
+        q = ("SELECT id, cwd, title, model, created, updated, tokens_in, tokens_out, "
+             "tokens_cached, tokens_cache_write, cost_usd FROM sessions")
         params: tuple[Any, ...] = ()
         if cwd:
             q += " WHERE cwd = ?"
@@ -125,19 +188,21 @@ class Store:
         with self._lock:
             rows = self._db.execute(q, (*params, limit)).fetchall()
         return [Session(id=r[0], cwd=r[1], title=r[2], model=r[3], created=r[4], updated=r[5],
-                        tokens_in=r[6], tokens_out=r[7], tokens_cached=r[8] or 0, store=self) for r in rows]
+                        tokens_in=r[6], tokens_out=r[7], tokens_cached=r[8] or 0,
+                        tokens_cache_write=r[9] or 0, cost_usd=float(r[10] or 0.0), store=self) for r in rows]
 
     def load(self, session_id: str) -> Session | None:
         with self._lock:
             row = self._db.execute(
-                "SELECT id, cwd, title, model, created, updated, tokens_in, tokens_out, tokens_cached "
-                "FROM sessions WHERE id = ?", (session_id,)).fetchone()
+                "SELECT id, cwd, title, model, created, updated, tokens_in, tokens_out, "
+                "tokens_cached, tokens_cache_write, cost_usd FROM sessions WHERE id = ?", (session_id,)).fetchone()
             if not row:
                 return None
             msgs = self._db.execute("SELECT data FROM messages WHERE session_id = ? ORDER BY idx",
                                     (session_id,)).fetchall()
         s = Session(id=row[0], cwd=row[1], title=row[2], model=row[3], created=row[4], updated=row[5],
-                    tokens_in=row[6], tokens_out=row[7], tokens_cached=row[8] or 0, store=self)
+                    tokens_in=row[6], tokens_out=row[7], tokens_cached=row[8] or 0,
+                    tokens_cache_write=row[9] or 0, cost_usd=float(row[10] or 0.0), store=self)
         s.messages = [json.loads(m[0]) for m in msgs]
         return s
 

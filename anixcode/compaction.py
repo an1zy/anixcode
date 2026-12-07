@@ -20,6 +20,7 @@ CONTEXT_HINTS: tuple[tuple[str, int], ...] = (
 DEFAULT_WINDOW = 64_000
 COMPACT_AT = 0.8  # compact when the history reaches 80% of the window
 PRUNED = "[old tool output removed to save context; run the tool again if you need it]"
+SUPERSEDED_READ = "[earlier read of this file superseded by a newer read below]"
 PRUNED_IMAGE = "[old image removed to save context]"
 SUMMARY_PREFIX = "[Summary of the earlier conversation]"
 
@@ -120,6 +121,119 @@ def transcript(messages: list[dict[str, Any]], max_chars: int) -> str:
             lines.append(f"[{role} calls {fn.get('name')}] {str(fn.get('arguments', ''))[:400]}")
     text = "\n".join(lines)
     return text if len(text) <= max_chars else "…(older part cut)…\n" + text[-max_chars:]
+
+
+def dedupe_reads(messages: list[dict[str, Any]], min_chars: int = 800) -> int:
+    """Replace older duplicate read() outputs for the same file slice with a tiny stub. Returns chars saved."""
+    # Map tool_call_id -> (norm_path, offset, limit) for every 'read' call
+    read_calls: dict[str, tuple[str, int, int]] = {}
+    for m in messages:
+        if m.get("role") != "assistant":
+            continue
+        for tc in m.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            if fn.get("name") != "read":
+                continue
+            cid = tc.get("id")
+            if not cid:
+                continue
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except ValueError:
+                continue
+            if not isinstance(args, dict):
+                continue
+            raw_path = str(args.get("path") or "").strip().replace("\\", "/")
+            if not raw_path:
+                continue
+            offset = int(args.get("offset") or 1)
+            limit = int(args.get("limit") or 0)
+            read_calls[cid] = (raw_path, offset, limit)
+
+    # Walk backwards so the newest read of each (path, offset, limit) or full file wins
+    seen_exact: set[tuple[str, int, int]] = set()
+    seen_full: set[str] = set()
+    saved = 0
+    for m in reversed(messages):
+        if m.get("role") != "tool":
+            continue
+        cid = m.get("tool_call_id")
+        if not cid or cid not in read_calls:
+            continue
+        content = m.get("content")
+        if not isinstance(content, str) or len(content) < min_chars or content in (PRUNED, SUPERSEDED_READ):
+            continue
+        key = read_calls[cid]
+        path, offset, limit = key
+        is_full = offset == 1 and limit == 0 and "(lines " not in content[-120:]
+        if key in seen_exact or path in seen_full:
+            saved += len(content) - len(SUPERSEDED_READ)
+            m["content"] = SUPERSEDED_READ
+        else:
+            seen_exact.add(key)
+            if is_full:
+                seen_full.add(path)
+    return saved
+
+
+def context_breakdown(messages: list[dict[str, Any]], system_text: str = "",
+                      rules_text: str = "", tool_schemas: list[dict[str, Any]] | None = None,
+                      window: int = DEFAULT_WINDOW) -> dict[str, Any]:
+    """Estimate token usage per category for /context diagnostics."""
+    rules_tok = len(rules_text) // 3
+    system_tok = max(0, len(system_text) // 3 - rules_tok)
+
+    builtin_tools_tok = 0
+    mcp_tools_tok = 0
+    mcp_by_server: dict[str, int] = {}
+    for schema in tool_schemas or []:
+        toks = len(json.dumps(schema, ensure_ascii=False)) // 3
+        name = str((schema.get("function") or {}).get("name") or "")
+        if name.startswith("mcp__"):
+            mcp_tools_tok += toks
+            srv = name.split("__", 2)[1] if "__" in name[5:] else "mcp"
+            mcp_by_server[srv] = mcp_by_server.get(srv, 0) + toks
+        else:
+            builtin_tools_tok += toks
+
+    call_names: dict[str, str] = {}
+    user_tok = 0
+    assistant_tok = 0
+    tool_tok = 0
+    heavy_tools: list[tuple[int, str]] = []
+    for m in messages:
+        role = m.get("role")
+        toks = _message_chars(m) // 3
+        if role == "user":
+            user_tok += toks
+        elif role == "assistant":
+            assistant_tok += toks
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                cid = tc.get("id")
+                if cid:
+                    arg_preview = str(fn.get("arguments") or "")[:40]
+                    call_names[cid] = f"{fn.get('name', '?')} {arg_preview}".strip()
+        elif role == "tool":
+            tool_tok += toks
+            label = call_names.get(str(m.get("tool_call_id") or ""), "tool")
+            heavy_tools.append((toks, label))
+
+    heavy_tools.sort(key=lambda x: x[0], reverse=True)
+    total = system_tok + rules_tok + builtin_tools_tok + mcp_tools_tok + user_tok + assistant_tok + tool_tok
+    return {
+        "system": system_tok,
+        "rules": rules_tok,
+        "tools_builtin": builtin_tools_tok,
+        "tools_mcp": mcp_tools_tok,
+        "mcp_by_server": mcp_by_server,
+        "user": user_tok,
+        "assistant": assistant_tok,
+        "tool_outputs": tool_tok,
+        "top_tools": heavy_tools[:3],
+        "total": total,
+        "window": window,
+    }
 
 
 def rebuild(summary: str, tail: list[dict[str, Any]]) -> list[dict[str, Any]]:

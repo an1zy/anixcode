@@ -34,6 +34,11 @@ class Settings:
     confirm_dangerous: bool = False  # if true, dangerous shell commands still ask even in full_access
     protect_secrets: bool = True  # warn/ask before reading .env, private keys, credentials
     reasoning_effort: str = ""  # "" | "low" | "medium" | "high"
+    small_model: str = ""  # cheaper/faster model for subagent, /compact, /btw, and model:fast commands
+    fallback_models: list[str] = field(default_factory=list)  # auto-failover models on 429/402/5xx
+    eco_mode: bool = False  # Token Saver mode: tighter tool caps, earlier pruning, fast helper model
+    session_budget: float = 0.0  # optional USD cap per session (0 = unlimited)
+    prune_at_tokens: int = 55_000  # cheap micro-pruning threshold in tokens (0 = only at 80% window)
     command_allow: list[str] = field(default_factory=list)  # shell patterns always allowed (e.g. "pytest*")
     command_deny: list[str] = field(default_factory=list)  # shell patterns always blocked (even in full_access)
     hooks: dict[str, str] = field(default_factory=dict)  # e.g. {"post_edit": "ruff check {path}"}
@@ -89,6 +94,18 @@ def load_settings(base: Path | None = None) -> Settings:
                      if isinstance(v, dict)}
     s.command_allow = [str(x) for x in (s.command_allow if isinstance(s.command_allow, list) else []) if isinstance(x, str)]
     s.command_deny = [str(x) for x in (s.command_deny if isinstance(s.command_deny, list) else []) if isinstance(x, str)]
+    s.fallback_models = [str(x).strip() for x in (s.fallback_models if isinstance(s.fallback_models, list) else [])
+                         if isinstance(x, str) and str(x).strip()]
+    s.small_model = str(s.small_model).strip() if isinstance(s.small_model, str) else ""
+    s.eco_mode = bool(s.eco_mode)
+    try:
+        s.session_budget = max(0.0, float(s.session_budget or 0.0))
+    except (TypeError, ValueError):
+        s.session_budget = 0.0
+    try:
+        s.prune_at_tokens = max(0, int(s.prune_at_tokens))
+    except (TypeError, ValueError):
+        s.prune_at_tokens = 55_000
     s.hooks = {str(k): str(v) for k, v in (s.hooks.items() if isinstance(s.hooks, dict) else [])
                if isinstance(k, str) and isinstance(v, str)}
     if s.reasoning_effort not in ("", "low", "medium", "high"):
@@ -140,6 +157,16 @@ def save_settings(s: Settings, base: Path | None = None) -> None:
 class Credentials:
     api_key: str = ""
     base_url: str = ""  # overrides the provider default (required for "custom")
+    extra_keys: list[str] = field(default_factory=list)  # optional backup API keys for 429/402 rotation
+
+    def all_keys(self) -> list[str]:
+        keys: list[str] = []
+        for raw in (self.api_key, *(self.extra_keys or ())):
+            for part in str(raw or "").replace("\n", ",").split(","):
+                k = part.strip()
+                if k and k not in keys:
+                    keys.append(k)
+        return keys
 
 
 def load_auth(base: Path | None = None) -> dict[str, Credentials]:
@@ -148,8 +175,18 @@ def load_auth(base: Path | None = None) -> dict[str, Credentials]:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    return {k: Credentials(**{f: str(v.get(f, "")) for f in ("api_key", "base_url")})
-            for k, v in raw.items() if isinstance(v, dict)}
+    out: dict[str, Credentials] = {}
+    for k, v in raw.items():
+        if not isinstance(v, dict):
+            continue
+        extra = v.get("extra_keys")
+        extra_list = [str(x).strip() for x in extra if isinstance(x, str) and str(x).strip()] if isinstance(extra, list) else []
+        out[k] = Credentials(
+            api_key=str(v.get("api_key", "")),
+            base_url=str(v.get("base_url", "")),
+            extra_keys=extra_list,
+        )
+    return out
 
 
 def save_auth(auth: dict[str, Credentials], base: Path | None = None) -> None:

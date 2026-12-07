@@ -47,8 +47,73 @@ class Usage:
     cache_write: int = 0
 
 
+@dataclass
+class RateLimitInfo:
+    remaining_requests: int | None = None
+    limit_requests: int | None = None
+    remaining_tokens: int | None = None
+    limit_tokens: int | None = None
+    reset_requests: str = ""
+    reset_tokens: str = ""
+
+    @property
+    def has_data(self) -> bool:
+        return any(v is not None for v in (
+            self.remaining_requests, self.limit_requests, self.remaining_tokens, self.limit_tokens,
+        ))
+
+
+@dataclass
+class BalanceInfo:
+    provider: str
+    summary: str
+    remaining_usd: float | None = None
+    used_usd: float | None = None
+    currency: str = "USD"
+    is_free_tier: bool = False
+
+
+def _int_header(headers: Any, *names: str) -> int | None:
+    for name in names:
+        val = headers.get(name)
+        if val is not None:
+            try:
+                return int(str(val).strip())
+            except ValueError:
+                pass
+    return None
+
+
+def parse_rate_limit_headers(headers: Any) -> RateLimitInfo | None:
+    """Extract rate-limit headers from OpenAI, Anthropic, Groq, or OpenRouter responses."""
+    info = RateLimitInfo(
+        remaining_requests=_int_header(
+            headers, "x-ratelimit-remaining-requests", "anthropic-ratelimit-requests-remaining",
+        ),
+        limit_requests=_int_header(
+            headers, "x-ratelimit-limit-requests", "anthropic-ratelimit-requests-limit",
+        ),
+        remaining_tokens=_int_header(
+            headers, "x-ratelimit-remaining-tokens", "anthropic-ratelimit-tokens-remaining",
+            "anthropic-ratelimit-input-tokens-remaining",
+        ),
+        limit_tokens=_int_header(
+            headers, "x-ratelimit-limit-tokens", "anthropic-ratelimit-tokens-limit",
+            "anthropic-ratelimit-input-tokens-limit",
+        ),
+        reset_requests=str(
+            headers.get("x-ratelimit-reset-requests") or headers.get("anthropic-ratelimit-requests-reset") or ""
+        ).strip(),
+        reset_tokens=str(
+            headers.get("x-ratelimit-reset-tokens") or headers.get("anthropic-ratelimit-tokens-reset") or ""
+        ).strip(),
+    )
+    return info if info.has_data else None
+
+
 # Rough USD per 1M tokens: (model_substring, input_per_M, output_per_M, cached_per_M).
 _PRICING: tuple[tuple[str, float, float, float], ...] = (
+    ("claude-opus-4-5", 5.0, 25.0, 0.5),
     ("claude-opus-4", 15.0, 75.0, 1.5),
     ("claude-sonnet-4", 3.0, 15.0, 0.3),
     ("claude-3-7-sonnet", 3.0, 15.0, 0.3),
@@ -62,27 +127,47 @@ _PRICING: tuple[tuple[str, float, float, float], ...] = (
     ("gpt-4.1", 2.0, 8.0, 0.5),
     ("gpt-4o-mini", 0.15, 0.6, 0.075),
     ("gpt-4o", 2.5, 10.0, 1.25),
+    ("gpt-5-mini", 0.25, 2.0, 0.025),
+    ("gpt-5-nano", 0.05, 0.4, 0.005),
     ("gpt-5", 1.25, 10.0, 0.125),
     ("o3-mini", 1.1, 4.4, 0.55),
     ("o4-mini", 1.1, 4.4, 0.275),
     ("o3", 2.0, 8.0, 0.5),
     ("gemini-2.5-pro", 1.25, 10.0, 0.31),
     ("gemini-2.5-flash", 0.15, 0.6, 0.0375),
+    ("gemini-3", 1.25, 10.0, 0.31),
     ("gemini", 0.3, 2.5, 0.075),
+    ("grok-4", 3.0, 15.0, 0.75),
     ("grok-3-mini", 0.3, 0.5, 0.075),
     ("grok", 3.0, 15.0, 0.75),
+    ("qwen3-coder", 0.3, 1.2, 0.075),
 )
 
 
-def estimate_cost(model: str, tokens_in: int, tokens_out: int, tokens_cached: int = 0) -> float | None:
+def estimate_cost(model: str, tokens_in: int, tokens_out: int, tokens_cached: int = 0,
+                  tokens_cache_write: int = 0) -> float | None:
     """Rough USD estimate for the session, or None for unknown/local models."""
     low = model.lower()
     row = next((r for r in _PRICING if r[0] in low), None)
     if row is None:
         return None
     _, pin, pout, pcached = row
-    uncached = max(0, tokens_in - tokens_cached)
-    return (uncached * pin + tokens_cached * pcached + tokens_out * pout) / 1_000_000
+    uncached = max(0, tokens_in - tokens_cached - tokens_cache_write)
+    pwrite = pin * 1.25  # Anthropic ephemeral prompt cache write surcharge (+25%)
+    return (uncached * pin + tokens_cached * pcached + tokens_cache_write * pwrite + tokens_out * pout) / 1_000_000
+
+
+def estimate_cache_savings(model: str, tokens_cached: int) -> float | None:
+    """Estimated USD saved by prompt cache hits."""
+    if tokens_cached <= 0:
+        return None
+    low = model.lower()
+    row = next((r for r in _PRICING if r[0] in low), None)
+    if row is None:
+        return None
+    _, pin, _, pcached = row
+    diff = max(0.0, pin - pcached)
+    return (tokens_cached * diff) / 1_000_000 if diff > 0 else None
 
 
 def format_cost(cost: float | None) -> str:
@@ -91,6 +176,32 @@ def format_cost(cost: float | None) -> str:
     if cost < 0.005:
         return f"~${cost:.4f}"
     return f"~${cost:.2f}"
+
+
+def _apply_openrouter_cache_control(model: str, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Add OpenRouter prompt cache_control breakpoints for Claude/Gemini models routed via OpenRouter."""
+    low = model.lower()
+    if not any(k in low for k in ("claude", "anthropic", "gemini")):
+        return messages
+    out: list[dict[str, Any]] = [dict(m) for m in messages]
+    # Mark system prompt for caching
+    for m in out:
+        if m.get("role") == "system" and isinstance(m.get("content"), str) and m["content"].strip():
+            m["content"] = [{"type": "text", "text": m["content"], "cache_control": {"type": "ephemeral"}}]
+            break
+    # Mark latest user message for multi-turn prefix caching
+    for m in reversed(out):
+        if m.get("role") == "user":
+            content = m.get("content")
+            if isinstance(content, str) and content.strip():
+                m["content"] = [{"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}]
+            elif isinstance(content, list) and content:
+                parts = [dict(p) if isinstance(p, dict) else p for p in content]
+                if isinstance(parts[-1], dict):
+                    parts[-1]["cache_control"] = {"type": "ephemeral"}
+                m["content"] = parts
+            break
+    return out
 
 
 @dataclass
@@ -166,10 +277,12 @@ class ChatStreamParser:
         if isinstance(usage, dict):
             details = usage.get("prompt_tokens_details") or {}
             cached = int(details.get("cached_tokens") or usage.get("prompt_cache_hit_tokens") or 0)
+            cache_write = int(details.get("cache_write_tokens") or usage.get("cache_creation_input_tokens") or 0)
             self._usage = Usage(
                 int(usage.get("prompt_tokens") or 0),
                 int(usage.get("completion_tokens") or 0),
                 cached=cached,
+                cache_write=cache_write,
             )
         events: list[TextDelta | ReasoningDelta] = []
         for choice in obj.get("choices") or []:
@@ -239,21 +352,89 @@ class LLMClient:
     """Talks to /chat/completions. Needs ``httpx``."""
 
     def __init__(self, base_url: str, api_key: str = "", timeout: float = 300.0,
-                 reasoning_effort: str = "") -> None:
+                 reasoning_effort: str = "", api_keys: list[str] | None = None) -> None:
         import httpx
 
         self._httpx = httpx
         self.base_url = base_url.rstrip("/") + "/"
         self.reasoning_effort = reasoning_effort
-        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-        headers["User-Agent"] = "anixcode"
+        self._keys: list[str] = [k for k in (api_keys or ([api_key] if api_key else [])) if k]
+        self._key_idx = 0
+        self.last_rate_limit: RateLimitInfo | None = None
+        headers: dict[str, str] = {"User-Agent": "anixcode"}
+        if self._keys:
+            headers["Authorization"] = f"Bearer {self._keys[0]}"
         self._http = httpx.AsyncClient(
             base_url=self.base_url, headers=headers,
             timeout=httpx.Timeout(connect=15.0, read=timeout, write=60.0, pool=15.0),
         )
 
+    def _rotate_key(self) -> bool:
+        """Switch to the next API key in the pool. Returns True if rotated."""
+        if len(self._keys) <= 1:
+            return False
+        self._key_idx = (self._key_idx + 1) % len(self._keys)
+        self._http.headers["Authorization"] = f"Bearer {self._keys[self._key_idx]}"
+        return True
+
     async def aclose(self) -> None:
         await self._http.aclose()
+
+    async def fetch_balance(self, provider: str = "") -> BalanceInfo | None:
+        """Fetch live API account balance for providers that expose a balance endpoint (DeepSeek, OpenRouter)."""
+        low = self.base_url.lower()
+        try:
+            if provider == "deepseek" or "deepseek.com" in low:
+                # DeepSeek balance endpoint lives at https://api.deepseek.com/user/balance (without /v1/)
+                url = self.base_url.rsplit("/v1/", 1)[0] + "/user/balance" if "/v1/" in low else "user/balance"
+                r = await self._http.get(url, timeout=10.0)
+                if r.status_code != 200:
+                    return None
+                data = r.json()
+                infos = data.get("balance_infos") or []
+                if not infos:
+                    return None
+                parts = []
+                rem_usd: float | None = None
+                currency = "USD"
+                for info in infos:
+                    cur = str(info.get("currency") or "USD")
+                    tot = str(info.get("total_balance") or "0")
+                    parts.append(f"{tot} {cur}")
+                    if cur.upper() == "USD" and rem_usd is None:
+                        try:
+                            rem_usd = float(tot)
+                            currency = cur
+                        except ValueError:
+                            pass
+                return BalanceInfo("DeepSeek", ", ".join(parts), remaining_usd=rem_usd, currency=currency)
+            if provider == "openrouter" or "openrouter.ai" in low:
+                r = await self._http.get("auth/key", timeout=10.0)
+                if r.status_code != 200:
+                    return None
+                data = (r.json() or {}).get("data") or {}
+                usage = data.get("usage")
+                limit_rem = data.get("limit_remaining")
+                limit_tot = data.get("limit")
+                is_free = bool(data.get("is_free_tier"))
+                parts = []
+                if limit_rem is not None:
+                    parts.append(f"${float(limit_rem):.2f}" + (f" / ${float(limit_tot):.2f}" if limit_tot is not None else ""))
+                elif is_free:
+                    parts.append("free tier")
+                if usage is not None:
+                    parts.append(f"used ${float(usage):.4f}")
+                if not parts:
+                    return None
+                return BalanceInfo(
+                    "OpenRouter", " · ".join(parts),
+                    remaining_usd=float(limit_rem) if limit_rem is not None else None,
+                    used_usd=float(usage) if usage is not None else None,
+                    is_free_tier=is_free,
+                )
+        except Exception:
+            return None
+        return None
 
     async def list_models(self) -> list[str]:
         try:
@@ -275,19 +456,27 @@ class LLMClient:
         failures, as long as nothing has been streamed yet."""
         import asyncio
 
-        body: dict[str, Any] = {"model": model, "messages": messages, "stream": True,
+        wire_messages = (
+            _apply_openrouter_cache_control(model, messages)
+            if "openrouter.ai" in self.base_url.lower()
+            else messages
+        )
+        body: dict[str, Any] = {"model": model, "messages": wire_messages, "stream": True,
                                 "stream_options": {"include_usage": True}}
         if self.reasoning_effort:
             body["reasoning_effort"] = self.reasoning_effort
         if tools:
             body["tools"] = tools
         attempt = 0
+        rotated_keys = 0
         while True:
             parser = ChatStreamParser()
             started = False
             retry: tuple[float, str] | None = None
             try:
                 async with self._http.stream("POST", "chat/completions", json=body) as r:
+                    if rl := parse_rate_limit_headers(r.headers):
+                        self.last_rate_limit = rl
                     if r.status_code >= 400:
                         text = (await r.aread()).decode("utf-8", errors="replace")
                         if r.status_code == 400 and "stream_options" in text and "stream_options" in body:
@@ -295,6 +484,14 @@ class LLMClient:
                             continue
                         if r.status_code == 400 and "reasoning_effort" in text and "reasoning_effort" in body:
                             body.pop("reasoning_effort")
+                            continue
+                        if r.status_code == 400 and "cache_control" in text and body["messages"] is not messages:
+                            body["messages"] = messages
+                            continue
+                        if r.status_code in (402, 429) and rotated_keys < len(self._keys) - 1 and self._rotate_key():
+                            rotated_keys += 1
+                            yield Retrying(rotated_keys, len(self._keys) - 1, 0.2, tr("смена API-ключа"))
+                            await asyncio.sleep(0.2)
                             continue
                         if r.status_code in RETRY_STATUSES and attempt < MAX_ATTEMPTS - 1:
                             retry = (retry_delay(attempt, r.headers.get("retry-after")),
@@ -522,25 +719,38 @@ class AnthropicClient:
     """Native Anthropic Messages API client with automatic Prompt Caching and thinking support."""
 
     def __init__(self, base_url: str, api_key: str = "", timeout: float = 300.0,
-                 reasoning_effort: str = "") -> None:
+                 reasoning_effort: str = "", api_keys: list[str] | None = None) -> None:
         import httpx
 
         self._httpx = httpx
         self.base_url = base_url.rstrip("/") + "/"
         self.reasoning_effort = reasoning_effort
+        self._keys: list[str] = [k for k in (api_keys or ([api_key] if api_key else [])) if k]
+        self._key_idx = 0
+        self.last_rate_limit: RateLimitInfo | None = None
         headers = {
             "anthropic-version": "2023-06-01",
             "User-Agent": "anixcode",
         }
-        if api_key:
-            headers["x-api-key"] = api_key
+        if self._keys:
+            headers["x-api-key"] = self._keys[0]
         self._http = httpx.AsyncClient(
             base_url=self.base_url, headers=headers,
             timeout=httpx.Timeout(connect=15.0, read=timeout, write=60.0, pool=15.0),
         )
 
+    def _rotate_key(self) -> bool:
+        if len(self._keys) <= 1:
+            return False
+        self._key_idx = (self._key_idx + 1) % len(self._keys)
+        self._http.headers["x-api-key"] = self._keys[self._key_idx]
+        return True
+
     async def aclose(self) -> None:
         await self._http.aclose()
+
+    async def fetch_balance(self, provider: str = "") -> BalanceInfo | None:
+        return None
 
     async def list_models(self) -> list[str]:
         try:
@@ -577,17 +787,25 @@ class AnthropicClient:
             body["thinking"] = {"type": "enabled", "budget_tokens": budget}
             body["max_tokens"] = max(body["max_tokens"], budget + 4096)
         attempt = 0
+        rotated_keys = 0
         while True:
             parser = AnthropicStreamParser()
             started = False
             retry: tuple[float, str] | None = None
             try:
                 async with self._http.stream("POST", "messages", json=body) as r:
+                    if rl := parse_rate_limit_headers(r.headers):
+                        self.last_rate_limit = rl
                     if r.status_code >= 400:
                         text = (await r.aread()).decode("utf-8", errors="replace")
                         if r.status_code == 400 and "thinking" in text and "thinking" in body:
                             body.pop("thinking")
                             body["max_tokens"] = 8192
+                            continue
+                        if r.status_code in (402, 429) and rotated_keys < len(self._keys) - 1 and self._rotate_key():
+                            rotated_keys += 1
+                            yield Retrying(rotated_keys, len(self._keys) - 1, 0.2, tr("смена API-ключа"))
+                            await asyncio.sleep(0.2)
                             continue
                         if r.status_code in RETRY_STATUSES and attempt < MAX_ATTEMPTS - 1:
                             retry = (retry_delay(attempt, r.headers.get("retry-after")),
@@ -618,9 +836,9 @@ class AnthropicClient:
 
 
 def make_client(base_url: str, api_key: str = "", provider: str = "",
-                reasoning_effort: str = "") -> LLMClient | AnthropicClient:
+                reasoning_effort: str = "", api_keys: list[str] | None = None) -> LLMClient | AnthropicClient:
     """Create the right client: native Anthropic (with prompt caching) for api.anthropic.com, else OpenAI-compatible."""
     low = base_url.lower()
     if (provider == "anthropic" and "anthropic.com" in low) or ("api.anthropic.com" in low and "/openai" not in low):
-        return AnthropicClient(base_url, api_key, reasoning_effort=reasoning_effort)
-    return LLMClient(base_url, api_key, reasoning_effort=reasoning_effort)
+        return AnthropicClient(base_url, api_key, reasoning_effort=reasoning_effort, api_keys=api_keys)
+    return LLMClient(base_url, api_key, reasoning_effort=reasoning_effort, api_keys=api_keys)

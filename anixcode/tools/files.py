@@ -14,6 +14,7 @@ from .base import (
 )
 
 MAX_READ_LINES = 2000
+ECO_READ_LINES = 400
 MAX_LINE = 2000
 
 
@@ -42,7 +43,9 @@ class ReadTool(Tool):
             raise ToolError(f"{ctx.rel(p)} is a binary file.")
         lines = read_text(p).splitlines()
         offset = max(1, int(args.get("offset") or 1))
-        limit = max(1, min(int(args.get("limit") or MAX_READ_LINES), MAX_READ_LINES))
+        default_limit = ECO_READ_LINES if ctx.eco_mode else MAX_READ_LINES
+        cap = 800 if ctx.eco_mode else MAX_READ_LINES
+        limit = max(1, min(int(args.get("limit") or default_limit), cap))
         chunk = lines[offset - 1: offset - 1 + limit]
         width = len(str(offset + len(chunk)))
         body = "\n".join(

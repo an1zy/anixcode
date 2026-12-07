@@ -50,6 +50,14 @@ You are working toward an explicit goal until it is completely done and verified
 - If you hit an external blocker you truly cannot resolve on your own, explain it clearly and include `[GOAL_BLOCKED]`.
 """
 
+ECO_DIRECTIVE = """
+# Token Saver (ECO)
+Conserve tokens and API limits:
+- Prefer grep/glob before reading files; pass tight offset/limit when reading large files.
+- Do not re-read files you already have in context unless they changed.
+- Keep tool calls batched and answers terse.
+"""
+
 BTW_PROMPT = """You are answering a quick side question (/btw) from the user while they work in ANIX Code.
 You have the current conversation as read-only context, and you have NO tools in this side reply.
 Answer briefly, directly, and concisely in the language of the user's question. Do not attempt tool calls."""
@@ -131,10 +139,23 @@ def skills_section(root: Path, global_dir: Path | None = None) -> str:
     return "\n".join(lines) + "\n"
 
 
-def system_prompt(root: Path, mode: str, goal: str = "", global_dir: Path | None = None) -> str:
-    env = (f"\n# Environment\n- Project folder: {root}\n- OS: {platform.system()} {platform.release()}\n"
-           f"- Shell for bash tool: {shell_name()}\n- Git repository: {_git_info(root)}\n"
-           f"- Today: {date.today().isoformat()}\n")
+def system_prompt(root: Path, mode: str, goal: str = "", global_dir: Path | None = None,
+                  eco: bool = False) -> str:
+    """Keep static sections first for maximum KV/prompt-cache hit rate across mode/goal switches."""
+    static_env = (
+        f"\n# Environment\n- Project folder: {root}\n- OS: {platform.system()} {platform.release()}\n"
+        f"- Shell for bash tool: {shell_name()}\n"
+    )
+    dynamic_env = f"- Git repository: {_git_info(root)}\n- Today: {date.today().isoformat()}\n"
     extra = (GOAL_DIRECTIVE + f"\nActive goal: {goal}\n") if goal else ""
-    return (BASE + (PLAN if mode == "plan" else BUILD) + extra + env
-            + project_rules(root, global_dir) + skills_section(root, global_dir))
+    eco_sec = ECO_DIRECTIVE if eco else ""
+    return (
+        BASE
+        + project_rules(root, global_dir)
+        + skills_section(root, global_dir)
+        + static_env
+        + dynamic_env
+        + (PLAN if mode == "plan" else BUILD)
+        + extra
+        + eco_sec
+    )

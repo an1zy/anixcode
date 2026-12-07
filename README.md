@@ -120,7 +120,17 @@ The set follows Claude Code and OpenCode.
 | `/explain <@file>` | explain code |
 | `/pr` | pull request description for the current branch |
 | `/undo` / `/redo` | undo the last answer's changes / bring them back |
+| `/rewind [n\|list]` | revert recent turns: both chat history and file edits |
+| `/fork [title]` | fork the current session into a new branch keeping full context |
+| `/diff` | show uncommitted `git diff` without calling the model |
+| `/copy [code]` | copy the last assistant reply (or code block) to clipboard |
 | `/compact` | compress the history |
+| `/context` | visual breakdown of what occupies the context window (prompt, AGENTS.md, MCP, tools, chat) |
+| `/cost` / `/usage` | token & `$` usage, cache savings, 24h/7d history, API rate limits & live balance (DeepSeek/OpenRouter) |
+| `/eco [on\|off]` | Token Saver mode: tighter tool output caps, early pruning, read deduplication |
+| `/budget [amount\|off]` | per-session USD spending cap (balance guard) |
+| `/smallmodel [name\|off]` | cheaper helper model for `subagent`, `/compact` and `/btw` (alias `/fast`) |
+| `/fallback [m1,m2\|off]` | automatic fallback models on `429`/`402`/`5xx` |
 | `/new`, `/clear`, `/sessions`, `/resume` | sessions |
 | `/model`, `/connect` | model and key |
 | `/project` | choose a project |
@@ -144,7 +154,9 @@ The set follows Claude Code and OpenCode.
 
 **Own commands.** A Markdown file in `.anixcode/commands/name.md` (this project) or in
 `%APPDATA%\anixcode\commands\name.md` / `~/.config/anixcode/commands/name.md` (all projects) becomes the
-command `/name`. `$ARGUMENTS` is replaced with everything after the command, `$1`, `$2` with single words.
+command `/name`. `$ARGUMENTS` is replaced with everything after the command, `$1`, `$2` with single words, and
+``!`shell command` `` injects local command output before calling the LLM. Optional frontmatter supports
+`description:`, `model:` (`fast` or model ID), and `mode:` (`plan` / `build`).
 An example is in `.anixcode/commands/check.md`:
 
 ```markdown

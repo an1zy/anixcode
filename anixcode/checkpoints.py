@@ -70,6 +70,42 @@ class Checkpoints:
             del self._mem[turn]
         return restored, deleted
 
+    def undo_since(self, min_turn: int) -> tuple[list[Path], list[Path]]:
+        """Revert all file snapshots taken at turn >= min_turn (newest first). Returns (restored, deleted)."""
+        store = self.session.store
+        if store is not None:
+            turns = store.snapshot_turns_since(self.session.id, min_turn)
+        else:
+            turns = [
+                (t, [(p, e, c) for p, (e, c) in self._mem[t].items()])
+                for t in sorted(self._mem, reverse=True)
+                if t >= min_turn
+            ]
+        restored: list[Path] = []
+        deleted: list[Path] = []
+        seen_r: set[Path] = set()
+        seen_d: set[Path] = set()
+        for turn, files in turns:
+            for raw, existed, content in files:
+                p = Path(raw)
+                if existed:
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(content)
+                    if p not in seen_r:
+                        seen_r.add(p)
+                        restored.append(p)
+                    seen_d.discard(p)
+                elif p.exists():
+                    p.unlink()
+                    if p not in seen_d:
+                        seen_d.add(p)
+                        deleted.append(p)
+            if store is not None:
+                store.drop_snapshot_turn(self.session.id, turn)
+            else:
+                self._mem.pop(turn, None)
+        return restored, deleted
+
     def redo_last(self) -> tuple[list[Path], list[Path]] | None:
         """Re-apply what the latest /undo reverted. Returns (restored, deleted)."""
         if not self._redo:

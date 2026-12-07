@@ -93,6 +93,7 @@ class ToolContext:
     todos: list[dict[str, str]] = field(default_factory=list)
     on_todos: Callable[[list[dict[str, str]]], None] | None = None
     browser: Any = None  # lazy HeadlessBrowser instance shared within session
+    eco_mode: bool = False  # tighter output caps when /eco is active
 
     def about_to_write(self, p: Path) -> None:
         if self.before_write is not None:
@@ -167,6 +168,21 @@ def make_diff(old: str, new: str, path: str) -> tuple[str, int, int]:
     removed = sum(1 for ln in lines if ln.startswith("-") and not ln.startswith("---"))
     text = "".join(ln if ln.endswith("\n") else ln + "\n" for ln in lines)
     return text, added, removed
+
+
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+
+
+def clean_shell_output(text: str) -> str:
+    """Strip ANSI escape codes and collapse carriage-return progress bar spam to save tokens."""
+    if not text:
+        return text
+    cleaned = _ANSI_RE.sub("", text).replace("\r\n", "\n")
+    if "\r" in cleaned:
+        cleaned = "\n".join(line.rsplit("\r", 1)[-1] for line in cleaned.split("\n"))
+    # Collapse runs of 3+ blank lines
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned
 
 
 def truncate(text: str, limit: int = 30_000) -> str:

@@ -9,7 +9,7 @@ import subprocess
 import sys
 from typing import Any
 
-from .base import Tool, ToolContext, ToolError, ToolResult, require, truncate
+from .base import Tool, ToolContext, ToolError, ToolResult, clean_shell_output, require, truncate
 
 
 def shell_name() -> str:
@@ -91,7 +91,8 @@ class BashTool(Tool):
             out = b"".join(chunks)
         except asyncio.TimeoutError:
             await _kill(proc)
-            partial = truncate(b"".join(chunks).decode("utf-8", errors="replace").replace("\r\n", "\n")) if chunks else ""
+            out_limit = 10_000 if ctx.eco_mode else 30_000
+            partial = truncate(clean_shell_output(b"".join(chunks).decode("utf-8", errors="replace")), limit=out_limit) if chunks else ""
             msg = f"Command timed out after {timeout}s and was stopped."
             if partial.strip():
                 msg = partial.rstrip() + f"\n\n[{msg}]"
@@ -99,7 +100,8 @@ class BashTool(Tool):
         except asyncio.CancelledError:
             await _kill(proc)
             raise
-        text = truncate(out.decode("utf-8", errors="replace").replace("\r\n", "\n"))
+        out_limit = 10_000 if ctx.eco_mode else 30_000
+        text = truncate(clean_shell_output(out.decode("utf-8", errors="replace")), limit=out_limit)
         code = proc.returncode
         body = (text.rstrip() or "(no output)") + f"\n\n[exit code {code}]"
         return ToolResult(body, title=f"→ {code}", error=code != 0)
