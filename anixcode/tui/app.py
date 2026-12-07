@@ -289,8 +289,6 @@ class AnixApp(App):
             model = Text(self.settings.model, style="bold")
             if self.settings.reasoning_effort:
                 model.append(f" ({self.settings.reasoning_effort})", style="dim")
-            if self.settings.eco_mode:
-                model.append(" · eco", style="dim")
             model.append(f"  {pname}", style="dim")
         else:
             model = Text(tr("модель не подключена · ctrl+o"), style="dim")
@@ -587,7 +585,7 @@ class AnixApp(App):
         arg_actions = {
             "mcp": self.action_mcp, "image": self.action_image, "goal": self.action_goal,
             "btw": self.action_btw, "browser": self.action_browser, "model": self.action_model,
-            "reasoning": self.action_reasoning, "eco": self.action_eco, "budget": self.action_budget,
+            "reasoning": self.action_reasoning, "budget": self.action_budget,
             "smallmodel": self.action_small_model, "fallback": self.action_fallback,
             "copy": self.action_copy, "fork": self.action_fork, "rewind": self.action_rewind,
         }
@@ -971,7 +969,6 @@ class AnixApp(App):
                 row(tr("Быстрая модель"), self.settings.small_model)
             if self.settings.fallback_models:
                 row(tr("Резервные модели"), " → ".join(self.settings.fallback_models))
-            row(tr("Режим ECO"), tr("вкл (/eco off)") if self.settings.eco_mode else tr("выкл (/eco on)"))
             await self.query_one("#chat", VerticalScroll).mount(Notice(out))
             self._scroll()
 
@@ -1016,32 +1013,8 @@ class AnixApp(App):
             for ttoks, tlabel in rep["top_tools"]:
                 if ttoks > 0:
                     out.append(f"    • ~{_tokens(ttoks):<7} {tlabel}\n", style="dim")
-        out.append(tr("\n  Совет: /compact сожмёт историю · /eco включит жёсткую экономию токенов"), style="dim")
+        out.append(tr("\n  Совет: /compact сожмёт историю"), style="dim")
         self._post_notice(out)
-
-    def action_eco(self, args: str = "") -> None:
-        val = args.strip().lower()
-        if not val:
-            new = not self.settings.eco_mode
-        elif val in ("on", "1", "true", "yes", "вкл"):
-            new = True
-        elif val in ("off", "0", "false", "no", "выкл"):
-            new = False
-        else:
-            self.notify(tr("Использование: /eco [on|off]"), severity="warning")
-            return
-        self.settings.eco_mode = new
-        save_settings(self.settings, self.config_base)
-        if self.agent:
-            self.agent.ctx.eco_mode = new
-        self._refresh_bars()
-        if new:
-            self._post_notice(Text(tr(
-                "ECO включён: read ≤ 400 строк, bash ≤ 10k символов, ранний pruning (32k), "
-                "дедупликация повторных чтений и компактный промпт."
-            ), style="green"))
-        else:
-            self.notify(tr("Режим ECO выключен"), timeout=2)
 
     def action_budget(self, args: str = "") -> None:
         raw = args.strip().lower().lstrip("$")

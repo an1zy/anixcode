@@ -549,8 +549,7 @@ EN: dict[str, str] = {
     # v0.14.0: Token Saver, cost/balance/limits, and pro harness commands
     '\n  MCP по серверам:\n': '\n  MCP by server:\n',
     '\n  Самые тяжёлые выводы тулов:\n': '\n  Heaviest tool outputs:\n',
-    '\n  Совет: /compact сожмёт историю · /eco включит жёсткую экономию токенов':
-        '\n  Tip: /compact shrinks history · /eco enables strict token saving',
+    '\n  Совет: /compact сожмёт историю': '\n  Tip: /compact shrinks history',
     '\n⚡ модель переключена: {0} → {1} ({2})': '\n⚡ model switched: {0} → {1} ({2})',
     '  (кэш сэкономил {0})': '  (cache saved {0})',
     'ECO включён: read ≤ 400 строк, bash ≤ 10k символов, ранний pruning (32k), дедупликация повторных чтений и компактный промпт.':

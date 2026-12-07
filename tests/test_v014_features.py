@@ -237,8 +237,9 @@ def test_custom_command_frontmatter_and_shell_injection(tmp_path):
         encoding="utf-8",
     )
     cmds = commands.all_commands(tmp_path, None)
-    for name in ("cost", "context", "eco", "budget", "smallmodel", "fallback", "diff", "copy", "fork", "rewind"):
+    for name in ("cost", "context", "budget", "smallmodel", "fallback", "diff", "copy", "fork", "rewind"):
         assert commands.find(name, cmds) is not None, f"missing command /{name}"
+    assert commands.find("eco", cmds) is None
     q = commands.find("quick", cmds)
     assert q is not None and q.model == "fast" and q.mode == "plan"
     rendered = commands.render(q.template, "extra", root=tmp_path)

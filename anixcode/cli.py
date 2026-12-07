@@ -112,10 +112,6 @@ def cmd_run(args: argparse.Namespace) -> int:
         settings.model = args.model
     if getattr(args, "small_model", None):
         settings.small_model = args.small_model
-    if getattr(args, "eco", False):
-        settings.eco_mode = True
-    if getattr(args, "no_eco", False):
-        settings.eco_mode = False
     if getattr(args, "budget", None):
         settings.session_budget = max(0.0, float(args.budget))
     if not settings.ready:
@@ -263,8 +259,6 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--json", action="store_true", help=tr("выводить события в формате NDJSON (для скриптов/CI)"))
         p.add_argument("--model", default="", help=tr("переопределить модель для этого запуска"))
         p.add_argument("--small-model", default="", help=tr("дешёвая модель для сабагентов и сжатия"))
-        p.add_argument("--eco", action="store_true", help=tr("режим экономии токенов (ECO)"))
-        p.add_argument("--no-eco", action="store_true", help=tr("отключить режим экономии токенов (ECO)"))
         p.add_argument("--budget", type=float, default=0.0, help=tr("лимит трат на запуск в USD"))
         p.add_argument("--provider", default="", help=tr("переопределить провайдера для этого запуска"))
         p.add_argument("--resume", default="", help=tr("продолжить сессию по её ID"))
