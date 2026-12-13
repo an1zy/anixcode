@@ -80,7 +80,11 @@ ACTIONS: tuple[Command, ...] = (
     Command("help", tr("все команды и клавиши"), action="help"),
     Command("new", tr("новая сессия"), action="new"),
     Command("clear", tr("новая сессия (то же, что /new)"), action="new"),
-    Command("sessions", tr("прошлые сессии этого проекта"), action="sessions"),
+    Command("sessions", tr("переключение между чатами и сессиями (Ctrl+S)"), action="sessions"),
+    Command("chats", tr("переключение между чатами (то же, что /sessions)"), action="sessions"),
+    Command("chat", tr("быстро переключить чат: /chat [prev|next|поиск]"), action="chat",
+            args_hint=tr("[prev|next|поиск]")),
+    Command("rename", tr("переименовать текущий чат"), action="rename", args_hint=tr("<название>")),
     Command("resume", tr("продолжить прошлую сессию"), action="sessions"),
     Command("undo", tr("откатить правки файлов из последнего ответа"), action="undo"),
     Command("redo", tr("вернуть то, что откатили /undo"), action="redo"),
@@ -124,6 +128,9 @@ ACTIONS: tuple[Command, ...] = (
     Command("browser", tr("встроенный headless-браузер внутри окна ANIX Code"), action="browser",
             args_hint=tr("[url|close]")),
     Command("skills", tr("найденные навыки проекта и системы (SKILL.md)"), action="skills"),
+    Command("agents", tr("профили субагентов (.anixcode/agents/*.md и встроенные)"), action="agents"),
+    Command("diagnostics", tr("авто-диагностика LSP/линтеров после правок: on / off / файл"), action="diagnostics",
+            args_hint=tr("[on|off|файл]")),
     Command("reasoning", tr("уровень размышлений модели: off / low / medium / high"), action="reasoning",
             args_hint="[off|low|medium|high]"),
     Command("exit", tr("выход"), action="exit"),
@@ -221,7 +228,7 @@ def _run_shell_snippet(cmd: str, root: Path, timeout: float = 10.0) -> str:
         return f"(command failed: {e})"
 
 
-def render(template: str, args: str, root: Path | None = None) -> str:
+def _substitute_args(template: str, args: str) -> str:
     try:
         words = shlex.split(args, posix=True) if args else []
     except ValueError:
@@ -229,7 +236,20 @@ def render(template: str, args: str, root: Path | None = None) -> str:
     out = template.replace("$ARGUMENTS", args)
     for i in range(1, 10):
         out = out.replace(f"${i}", words[i - 1] if i <= len(words) else "")
-    if root is not None and "!`" in out:
+    return out
+
+
+def shell_snippets(template: str, args: str = "") -> list[str]:
+    """Return shell commands embedded via !`...` in a command template (after arg substitution)."""
+    if "!`" not in template:
+        return []
+    substituted = _substitute_args(template, args)
+    return [m.group(1).strip() for m in _SHELL_INJECT_RE.finditer(substituted) if m.group(1).strip()]
+
+
+def render(template: str, args: str, root: Path | None = None, allow_shell: bool = True) -> str:
+    out = _substitute_args(template, args)
+    if allow_shell and root is not None and "!`" in out:
         out = _SHELL_INJECT_RE.sub(lambda m: _run_shell_snippet(m.group(1).strip(), root), out)
     if args and "$ARGUMENTS" not in template and not re.search(r"\$[1-9]", template):
         out += f"\n\n{args}"

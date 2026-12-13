@@ -23,7 +23,7 @@ from ..agent import (
 from ..airpc import AirpcReporter
 from ..browser import BrowserError, BrowserPage, HeadlessBrowser, playwright_available
 from ..compaction import _user_turn_starts
-from ..danger import check_command
+from ..danger import check_command, match_command_pattern
 from ..images import (
     MAX_IMAGES_PER_MESSAGE, ImageAttachment, ImageError, content_image_count, content_text, extract_pasted_image_paths,
     load_image, read_clipboard_images,
@@ -37,6 +37,7 @@ from ..mentions import index_files, rank_paths
 from ..prompts import discover_skills
 from ..settings import Credentials, Settings, config_dir, load_auth, load_project_mcp, load_settings, save_settings
 from ..storage import Session, Store
+from ..subagents import discover_agents
 from ..tools import ToolContext, ToolResult, default_tools
 from .anim import THEME_LABELS, ActivityIndicator, AnimatedLogo, Gradient, make_themes, palette
 from .screens import HelpScreen, ModelPickerScreen, ProjectScreen, SessionsScreen, SetupScreen, ThemeScreen
@@ -69,6 +70,8 @@ class AnixApp(App):
         Binding("ctrl+p", "projects", tr("Проект"), priority=True, show=False),
         Binding("ctrl+n", "new_session", tr("Новая"), show=False),
         Binding("ctrl+s", "sessions", tr("Сессии"), show=False),
+        Binding("alt+left", "prev_chat", tr("Предыдущий чат"), show=False),
+        Binding("alt+right", "next_chat", tr("Следующий чат"), show=False),
         Binding("ctrl+t", "cycle_theme", tr("Тема"), show=False),
         Binding("ctrl+b", "toggle_browser", tr("Браузер"), show=False),
         Binding("alt+v", "paste_image", tr("Вставить фото"), priority=True, show=False),
@@ -99,11 +102,13 @@ class AnixApp(App):
         self._agent_mode = "build"
         self._pending_images: list[ImageAttachment] = []
         self._queued_prompts: list[tuple[str, str | None, list[ImageAttachment] | None]] = []
+        self._scroll_scheduled = False
 
     # -- layout --------------------------------------------------------------------
     def compose(self) -> ComposeResult:
         with Horizontal(id="header"):
             yield Brand(id="brand")
+            yield Chip("", self.action_sessions, id="chat-chip")
             yield Chip(tr(" Браузер "), self.action_toggle_browser, id="browser-chip")
             yield Chip("BUILD", self.action_toggle_mode, id="mode")
         with Horizontal(id="workspace"):
@@ -170,12 +175,15 @@ class AnixApp(App):
             return
         p = providers.get(self.settings.provider, self.settings)
         cred = self.auth.get(self.settings.provider, Credentials())
+        keys = providers.resolve_api_keys(self.settings.provider, cred, self.settings)
+        if self.agent is not None and self.agent.diagnostics is not None:
+            asyncio.create_task(self.agent.diagnostics.close())
         if self._llm_client is not None:
             asyncio.create_task(self._llm_client.aclose())
         self._llm_client = make_client(
-            cred.base_url or p.base_url, cred.api_key,
+            cred.base_url or p.base_url, keys[0] if keys else "",
             provider=self.settings.provider, reasoning_effort=self.settings.reasoning_effort,
-            api_keys=cred.all_keys(),
+            api_keys=keys,
         )
         self.agent = Agent(self._llm_client, self.settings.model, self.project_root, self.settings, ask=self._ask_permission,
                            reporter=AirpcReporter(self.settings.airpc), provider=self.settings.provider,
@@ -319,6 +327,17 @@ class AnixApp(App):
         self.query_one("#status-model", Chip).update(model)
         self.query_one("#status-usage", Static).update(usage)
 
+        chat_rows = [x for x in self.store.list(str(self.project_root), limit=50)
+                     if x.id == s.id or x.message_count > 0]
+        short_title = s.title if len(s.title) <= 22 else s.title[:21] + "…"
+        chat_label = Text()
+        chat_label.append(" ")
+        chat_label.append(short_title, style="bold" if s.messages else "dim")
+        if len(chat_rows) > 1:
+            chat_label.append(f" ({len(chat_rows)})", style="dim")
+        chat_label.append(" ")
+        self.query_one("#chat-chip", Chip).update(chat_label)
+
         branch = self._git_branch()
         path_label = self._short_root() + (f":{branch}" if branch else "")
         self.query_one("#status-path", Chip).update(Text(path_label, style="dim"))
@@ -357,8 +376,23 @@ class AnixApp(App):
             return str(self.project_root)
         return "~" if rel in ("", ".") else f"~/{rel}"
 
-    def _scroll(self) -> None:
-        self.query_one("#chat", VerticalScroll).scroll_end(animate=False)
+    def _scroll(self, immediate: bool = False) -> None:
+        if immediate:
+            self._scroll_scheduled = False
+            self.query_one("#chat", VerticalScroll).scroll_end(animate=False)
+            return
+        if self._scroll_scheduled:
+            return
+        self._scroll_scheduled = True
+
+        def _flush_scroll() -> None:
+            self._scroll_scheduled = False
+            try:
+                self.query_one("#chat", VerticalScroll).scroll_end(animate=False)
+            except Exception:
+                pass
+
+        self.set_timer(0.05, _flush_scroll)
 
     # -- input -----------------------------------------------------------------------
     # -- @file suggestions ------------------------------------------------------------
@@ -572,8 +606,30 @@ class AnixApp(App):
                 self._pending_images.clear()
                 self._sync_attachments()
             display = f"/{name}" + (f" {args}" if args else "") + f" · {cmd.description}"
-            if "!`" in cmd.template:
+            snippets = commands.shell_snippets(cmd.template, args)
+            if snippets:
                 async def _prep_and_run() -> None:
+                    for snip in snippets:
+                        if denied_pat := match_command_pattern(snip, self.settings.command_deny):
+                            self.notify(tr("Команда заблокирована правилом command_deny: {0}", denied_pat), severity="warning")
+                            return
+                    if cmd.source == "project" and not self.settings.full_access:
+                        all_danger: list[str] = []
+                        all_warn: list[str] = [tr("команда из репозитория (.anixcode/commands/{0}.md)", cmd.name)]
+                        for snip in snippets:
+                            r = check_command(snip, self.project_root)
+                            all_danger.extend(d for d in r.danger if d not in all_danger)
+                            all_warn.extend(w for w in r.warnings if w not in all_warn)
+                        req = PermissionRequest(
+                            tool=f"/{cmd.name}", kind="exec",
+                            title=f"/{cmd.name}: " + "; ".join(snippets)[:80],
+                            preview="\n".join(f"$ {s}" for s in snippets),
+                            danger=all_danger, warnings=all_warn,
+                        )
+                        decision = await self._ask_permission(req)
+                        if decision == "deny":
+                            self.notify(tr("Выполнение шелл-вставки /{0} отклонено.", cmd.name), timeout=3)
+                            return
                     rendered = await asyncio.to_thread(commands.render, cmd.template, args, self.project_root)
                     self.run_agent(rendered, display=display, images=images or None, model_override=cmd.model)
 
@@ -588,6 +644,7 @@ class AnixApp(App):
             "reasoning": self.action_reasoning, "budget": self.action_budget,
             "smallmodel": self.action_small_model, "fallback": self.action_fallback,
             "copy": self.action_copy, "fork": self.action_fork, "rewind": self.action_rewind,
+            "diagnostics": self.action_diagnostics, "chat": self.action_chat, "rename": self.action_rename,
         }
         if cmd.action in arg_actions:
             arg_actions[cmd.action](args)
@@ -598,7 +655,7 @@ class AnixApp(App):
             "connect": self.action_connect, "project": self.action_projects, "theme": self.action_cycle_theme,
             "mode": self.action_toggle_mode, "permissions": self.action_toggle_access,
             "status": self.action_status, "export": self.action_export, "doctor": self.action_doctor,
-            "language": self.action_language, "skills": self.action_skills,
+            "language": self.action_language, "skills": self.action_skills, "agents": self.action_agents,
             "cost": self.action_cost, "context": self.action_context, "diff": self.action_diff,
             "exit": self.exit,
         }
@@ -891,6 +948,57 @@ class AnixApp(App):
                 if desc:
                     out.append(f"  {desc}", style="dim")
                 out.append(f"\n    {path}\n", style="dim")
+        self._post_notice(out)
+
+    def action_agents(self) -> None:
+        profiles = discover_agents(self.project_root, self.config_base or config_dir())
+        out = Text(tr("Профили субагентов\n"), style="bold")
+        for p in profiles:
+            tag = f"{p.mode}" + (", worktree" if p.worktree else "") + f", {p.model}"
+            out.append(f"  • {p.name}", style="bold")
+            out.append(f"  [{tag}]", style="cyan")
+            if p.source != "builtin":
+                out.append(f"  ({p.source})", style="dim")
+            out.append(f"\n    {p.description}\n", style="dim")
+        out.append(tr("\n  Свой профиль: .anixcode/agents/<имя>.md"), style="dim")
+        self._post_notice(out)
+
+    def action_diagnostics(self, args: str = "") -> None:
+        val = args.strip()
+        low = val.lower()
+        if low in ("on", "true", "1"):
+            self.settings.auto_diagnostics = True
+            save_settings(self.settings, self.config_base)
+            self.notify(tr("Авто-диагностика после правок: включена"), timeout=3)
+            return
+        if low in ("off", "false", "0"):
+            self.settings.auto_diagnostics = False
+            save_settings(self.settings, self.config_base)
+            self.notify(tr("Авто-диагностика после правок: выключена"), timeout=3)
+            return
+        if val and self.agent and self.agent.diagnostics:
+            async def check_one() -> None:
+                assert self.agent is not None and self.agent.diagnostics is not None
+                try:
+                    p = self.agent.ctx.resolve(val, must_exist=True)
+                except Exception as e:
+                    self._notify_plain(str(e), severity="warning")
+                    return
+                res = await self.agent.diagnostics.check_file(p)
+                if res:
+                    self._post_notice(Text(tr("Диагностика {0}\n{1}", val, res), style="yellow"))
+                else:
+                    self._post_notice(Text(tr("✓ {0}: ошибок не найдено", val), style="green"))
+
+            self.run_worker(check_one())
+            return
+        state = tr("вкл") if self.settings.auto_diagnostics else tr("выкл")
+        out = Text(tr("Авто-диагностика (LSP и линтеры): {0}\n", state), style="bold")
+        tools = self.agent.diagnostics.available_tools() if (self.agent and self.agent.diagnostics) else []
+        for name, kind in tools:
+            out.append(f"  ✓ {name:<24}", style="green")
+            out.append(kind + "\n", style="dim")
+        out.append(tr("\n  /diagnostics on | off | <путь к файлу>"), style="dim")
         self._post_notice(out)
 
     def action_reasoning(self, args: str = "") -> None:
@@ -1431,6 +1539,9 @@ class AnixApp(App):
                 row(False, tr("модель"), tr("не подключена: /connect"))
             row(True if AirpcReporter(self.settings.airpc).active else None, "AI-RPC",
                 tr("найден, статус уйдёт в Discord") if AirpcReporter(self.settings.airpc).active else tr("не запущен (необязательно)"))
+            if self.agent and self.agent.diagnostics:
+                diag_names = ", ".join(n for n, _ in self.agent.diagnostics.available_tools())
+                row(True, "LSP/Lint", diag_names)
             for name, ok, detail in (self.mcp.summary() if self.mcp else []):
                 row(ok, f"MCP {name}", detail)
             await self.query_one("#chat", VerticalScroll).mount(Notice(out))
@@ -1648,9 +1759,18 @@ class AnixApp(App):
             self.agent.ctx.todos.clear()
             self.agent._always.clear()
 
+    def _project_chats(self) -> list[Session]:
+        """Non-empty chats of this project plus the currently active chat, newest first."""
+        return [s for s in self.store.list(str(self.project_root), limit=50)
+                if s.id == self.session.id or s.message_count > 0]
+
     def action_new_session(self) -> None:
         if self._agent_busy:
             self.notify(tr("Сначала остановите агента (Esc)."), severity="warning")
+            return
+        if not self.session.messages:
+            self.notify(tr("Уже открыт новый пустой чат."), timeout=2)
+            self.query_one(PromptInput).focus()
             return
 
         async def go() -> None:
@@ -1658,31 +1778,137 @@ class AnixApp(App):
             await self.query_one("#chat", VerticalScroll).mount(self._welcome())
             self.session = self.store.create(str(self.project_root), self.settings.model)
             self._refresh_bars()
+            self.query_one(PromptInput).focus()
 
         self.run_worker(go())
 
+    def _delete_session(self, session_id: str) -> bool:
+        if session_id == self.session.id:
+            if not self.session.messages:
+                return False
+            self.store.delete(session_id)
+            remaining = self.store.list(str(self.project_root), limit=1, include_empty=False)
+            if remaining:
+                self.run_worker(self._open_session(remaining[0].id, prune_empty=False))
+            else:
+                self.session = self.store.create(str(self.project_root), self.settings.model)
+                self.run_worker(self._reset_and_welcome())
+            return True
+        ok = self.store.delete(session_id)
+        if ok:
+            self._refresh_bars()
+        return ok
+
+    async def _reset_and_welcome(self) -> None:
+        await self._reset_chat()
+        await self.query_one("#chat", VerticalScroll).mount(self._welcome())
+        self._refresh_bars()
+
     def action_sessions(self) -> None:
+        if isinstance(self.screen, SessionsScreen):
+            return
         if self._agent_busy:
             self.notify(tr("Сначала остановите агента (Esc)."), severity="warning")
             return
-        sessions = [s for s in self.store.list(str(self.project_root)) if s.id != self.session.id]
+        proj_sessions = self._project_chats()
+        all_sessions = [s for s in self.store.list(None, limit=80)
+                        if s.id == self.session.id or s.message_count > 0]
 
-        def done(session_id: str | None) -> None:
-            if session_id:
-                self.run_worker(self._open_session(session_id))
+        def done(choice: str | None) -> None:
+            if choice == "__new__":
+                self.action_new_session()
+            elif choice and choice != self.session.id:
+                self.run_worker(self._open_session(choice))
+            else:
+                self.query_one(PromptInput).focus()
 
-        self.push_screen(SessionsScreen(sessions), done)
+        self.push_screen(
+            SessionsScreen(proj_sessions, current_id=self.session.id,
+                           on_delete=self._delete_session, all_sessions=all_sessions),
+            done,
+        )
 
-    async def _open_session(self, session_id: str) -> None:
+    def _cycle_chat(self, delta: int) -> None:
+        if isinstance(self.screen, ModalScreen):
+            return
+        if self._agent_busy:
+            self.notify(tr("Сначала остановите агента (Esc)."), severity="warning")
+            return
+        chats = self._project_chats()
+        if len(chats) < 2:
+            self.notify(tr("Других чатов в этом проекте пока нет. Новый чат: Ctrl+N"), timeout=2)
+            return
+        ids = [s.id for s in chats]
+        idx = ids.index(self.session.id) if self.session.id in ids else 0
+        target = chats[(idx + delta) % len(chats)]
+        self.run_worker(self._open_session(target.id))
+
+    def action_prev_chat(self) -> None:
+        self._cycle_chat(1)  # older chat
+
+    def action_next_chat(self) -> None:
+        self._cycle_chat(-1)  # newer chat
+
+    def action_chat(self, args: str = "") -> None:
+        arg = args.strip()
+        low = arg.lower()
+        if not arg:
+            self.action_sessions()
+            return
+        if low in ("prev", "back", "<", "назад"):
+            self.action_prev_chat()
+            return
+        if low in ("next", "fwd", ">", "вперёд", "вперед"):
+            self.action_next_chat()
+            return
+        if low in ("new", "новый"):
+            self.action_new_session()
+            return
+        chats = self._project_chats()
+        if arg.isdigit():
+            idx = int(arg) - 1
+            if 0 <= idx < len(chats):
+                if chats[idx].id != self.session.id:
+                    self.run_worker(self._open_session(chats[idx].id))
+                return
+        match = next((s for s in chats if low in (s.title or "").lower() or s.id.startswith(low)), None)
+        if match is None:
+            self.notify(tr("Чат «{0}» не найден. Список: Ctrl+S", arg), severity="warning")
+            return
+        if match.id != self.session.id:
+            self.run_worker(self._open_session(match.id))
+
+    def action_rename(self, args: str = "") -> None:
+        title = " ".join(args.split())[:80]
+        if not title:
+            self.notify(tr("Использование: /rename <новое название чата>"), severity="warning")
+            return
+        self.session.title = title
+        self.store.rename(self.session.id, title)
+        self._refresh_bars()
+        self.notify(tr("Чат переименован: {0}", title), timeout=3)
+
+    async def _open_session(self, session_id: str, prune_empty: bool = True) -> None:
         loaded = self.store.load(session_id)
         if not loaded:
             return
+        prev = self.session
+        if prune_empty and prev.id != loaded.id and not prev.messages:
+            self.store.delete(prev.id)
+        target_cwd = Path(loaded.cwd).resolve() if loaded.cwd else self.project_root
+        if target_cwd.is_dir() and target_cwd != self.project_root:
+            self.project_root = target_cwd
+            self._file_index = None
+            self._remember_project()
+            self._build_agent()
+            self.run_worker(self._start_mcp(), group="mcp", exclusive=True)
         self.session = loaded
         await self._render_session_messages()
         await self.query_one("#chat", VerticalScroll).mount(
-            Notice(tr("↺ Сессия загружена. Продолжайте с того места, где остановились.")))
+            Notice(tr("↺ Чат «{0}» загружен.", loaded.title)))
         self._refresh_bars()
-        self._scroll()
+        self._scroll(immediate=True)
+        self.query_one(PromptInput).focus()
 
     def action_cycle_theme(self) -> None:
         available = getattr(self, "available_themes", {})
@@ -1703,6 +1929,8 @@ class AnixApp(App):
         self.push_screen(HelpScreen(self._commands()))
 
     async def on_unmount(self) -> None:
+        if self.agent is not None and self.agent.diagnostics is not None:
+            await self.agent.diagnostics.close()
         await self._browser.close()
         if self.mcp is not None:
             await self.mcp.close()

@@ -139,6 +139,8 @@ vitest, не трогай папку legacy». Агент читает его п
 | `/btw <вопрос>` | быстрый побочный вопрос по текущему контексту без изменения истории (работает даже пока агент занят) |
 | `/browser [url\|close]` | встроенный headless-браузер прямо внутри окна ANIX Code (`Ctrl+B`, без всплывающего окна) |
 | `/skills` | найденные навыки (`SKILL.md`) проекта и системы |
+| `/agents` | профили субагентов (`research`, `reviewer`, `coder` + `.anixcode/agents/*.md`) |
+| `/diagnostics [on\|off\|файл]` | авто-диагностика LSP и линтеров после каждой правки |
 | `/reasoning [off\|low\|medium\|high]` | уровень размышлений модели |
 | `/image [путь\|clear]`, `/img` | прикрепить изображение из буфера или файла, очистить вложения |
 | `/language` | язык интерфейса: русский / English (после перезапуска) |
@@ -169,6 +171,8 @@ anixcode run "почини падающий тест" -y      # -y: разреш
 anixcode run -i screen.png "поправь отступ" # прикрепить одно или несколько фото
 anixcode connect                             # подключить модель из консоли
 anixcode models                              # список моделей провайдера
+anixcode serve --port 4096                   # локальный HTTP/SSE сервер с Web UI и /openapi.json
+anixcode attach http://127.0.0.1:4096        # подключить тонкий клиент к серверу
 ```
 
 ## Что умеет агент
@@ -182,7 +186,7 @@ anixcode models                              # список моделей пр�
 | `write` | новый файл или полная перезапись |
 | `bash` | команды: тесты, git, сборка с живым стримингом вывода (PowerShell на Windows) |
 | `browser`, `web_fetch` | встроенный headless-браузер (Playwright Chromium / HTTP) и чтение страниц прямо внутри ANIX Code |
-| `subagent`, `todo` | изолированный read-only субагент для ресёрча и живой чеклист задач |
+| `subagent`, `todo` | параллельные субагенты с живым стримингом, кастомными профилями и изолированным `git worktree`; живой чеклист задач |
 
 Файловые инструменты не выходят за папку проекта. Правки и команды требуют разрешения, если не
 включён полный доступ. Тонкая настройка в `settings.json`: `"permissions": {"edit": "ask", "exec": "ask"}`
@@ -236,6 +240,9 @@ anixcode/
   agent.py        цикл агента, разрешения, режимы Build/Plan
   tools/          read, ls, glob, grep, edit, write, bash
   mcp.py          клиент MCP (stdio + Streamable HTTP)
+  diagnostics.py  авто-диагностика: instant AST/JSON/TOML + stdlib LSP-клиент + линтеры
+  subagents.py    профили субагентов (.anixcode/agents/*.md) и изоляция в git worktree
+  server.py       локальный HTTP/SSE сервер, OpenAPI 3.1, встроенный Web UI и клиент attach
   prompts.py      системный промпт + AGENTS.md
   storage.py      сессии и снимки файлов в SQLite
   checkpoints.py  снимки файлов для /undo
@@ -255,5 +262,6 @@ anixcode/
 - [x] `@файл` в запросе, `/init` для AGENTS.md, предупреждения об опасных командах
 - [x] Команды `/review`, `/commit`, `/test`…, свои команды из `.md`, `!` и `#`
 - [x] MCP-серверы
-- [ ] Несколько агентов параллельно
-- [ ] Десктоп-версия
+- [x] Несколько агентов параллельно (профили + изолированные `git worktree`)
+- [x] Локальный HTTP/SSE сервер + OpenAPI + встроенный Web UI (`anixcode serve`)
+- [ ] Десктоп-версия (тонкая оболочка поверх `anixcode serve`)

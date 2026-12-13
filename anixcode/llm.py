@@ -244,6 +244,7 @@ class Completion:
     tool_calls: list[ToolCall] = field(default_factory=list)
     finish_reason: str | None = None
     usage: Usage | None = None
+    thinking_blocks: list[dict[str, Any]] = field(default_factory=list)
 
 
 class ChatStreamParser:
@@ -467,10 +468,14 @@ class LLMClient(_BaseHTTPClient):
         failures, as long as nothing has been streamed yet."""
         import asyncio
 
+        clean_messages = [
+            {k: v for k, v in m.items() if k != "thinking_blocks"} if "thinking_blocks" in m else m
+            for m in messages
+        ]
         wire_messages = (
-            _apply_openrouter_cache_control(model, messages)
+            _apply_openrouter_cache_control(model, clean_messages)
             if "openrouter.ai" in self.base_url.lower()
-            else messages
+            else clean_messages
         )
         body: dict[str, Any] = {"model": model, "messages": wire_messages, "stream": True,
                                 "stream_options": {"include_usage": True}}
@@ -558,6 +563,18 @@ def _openai_to_anthropic_messages(messages: list[dict[str, Any]]) -> tuple[list[
             continue
         if role == "assistant":
             blocks: list[dict[str, Any]] = []
+            for tb in m.get("thinking_blocks") or []:
+                if not isinstance(tb, dict):
+                    continue
+                t_kind = tb.get("type")
+                if t_kind == "thinking" and tb.get("signature"):
+                    blocks.append({
+                        "type": "thinking",
+                        "thinking": str(tb.get("thinking") or ""),
+                        "signature": str(tb["signature"]),
+                    })
+                elif t_kind == "redacted_thinking" and tb.get("data"):
+                    blocks.append({"type": "redacted_thinking", "data": str(tb["data"])})
             if isinstance(content, str) and content:
                 blocks.append({"type": "text", "text": content})
             for tc in m.get("tool_calls") or []:
@@ -646,6 +663,7 @@ class AnthropicStreamParser:
         self._text: list[str] = []
         self._reasoning: list[str] = []
         self._blocks: dict[int, dict[str, str]] = {}
+        self._thinking_blocks: dict[int, dict[str, str]] = {}
         self._finish: str | None = None
         self._prompt = 0
         self._completion = 0
@@ -690,11 +708,23 @@ class AnthropicStreamParser:
         elif ev_type == "content_block_start":
             idx = int(obj.get("index", 0))
             block = obj.get("content_block") or {}
-            if block.get("type") == "tool_use":
+            btype = block.get("type")
+            if btype == "tool_use":
                 self._blocks[idx] = {
                     "id": str(block.get("id") or f"toolu_{uuid.uuid4().hex[:12]}"),
                     "name": str(block.get("name") or ""),
                     "args": "",
+                }
+            elif btype == "thinking":
+                self._thinking_blocks[idx] = {
+                    "type": "thinking",
+                    "thinking": str(block.get("thinking") or ""),
+                    "signature": str(block.get("signature") or ""),
+                }
+            elif btype == "redacted_thinking":
+                self._thinking_blocks[idx] = {
+                    "type": "redacted_thinking",
+                    "data": str(block.get("data") or ""),
                 }
         elif ev_type == "content_block_delta":
             idx = int(obj.get("index", 0))
@@ -709,7 +739,14 @@ class AnthropicStreamParser:
                 txt = delta.get("thinking")
                 if isinstance(txt, str) and txt:
                     self._reasoning.append(txt)
+                    tb = self._thinking_blocks.setdefault(idx, {"type": "thinking", "thinking": "", "signature": ""})
+                    tb["thinking"] += txt
                     return [ReasoningDelta(txt)]
+            elif dtype == "signature_delta":
+                sig = delta.get("signature")
+                if isinstance(sig, str) and sig:
+                    tb = self._thinking_blocks.setdefault(idx, {"type": "thinking", "thinking": "", "signature": ""})
+                    tb["signature"] += sig
             elif dtype == "input_json_delta":
                 part = delta.get("partial_json")
                 if isinstance(part, str) and idx in self._blocks:
@@ -722,8 +759,14 @@ class AnthropicStreamParser:
             for _, slot in sorted(self._blocks.items())
             if slot["name"]
         ]
+        tblocks = [
+            b for _, b in sorted(self._thinking_blocks.items())
+            if (b["type"] == "redacted_thinking" and b.get("data"))
+            or (b["type"] == "thinking" and (b.get("thinking") or b.get("signature")))
+        ]
         usage = Usage(self._prompt, self._completion, self._cached, self._cache_write) if self._has_usage else None
-        return Completion("".join(self._text), "".join(self._reasoning), calls, self._finish, usage)
+        return Completion("".join(self._text), "".join(self._reasoning), calls, self._finish, usage,
+                          thinking_blocks=tblocks)
 
 
 class AnthropicClient(_BaseHTTPClient):

@@ -23,14 +23,14 @@ Screen {
     background: $warning;
     color: $background;
 }
-#browser-chip {
+#browser-chip, #chat-chip {
     width: auto;
     margin-right: 1;
     padding: 0 1;
     background: $surface;
     color: $text-muted;
 }
-#browser-chip:hover, #mode:hover {
+#browser-chip:hover, #chat-chip:hover, #mode:hover {
     text-style: bold reverse;
 }
 #browser-links {
@@ -331,8 +331,8 @@ ModalScreen {
     margin: 1 0 0 0;
 }
 #session-list {
-    height: auto;
-    max-height: 20;
+    height: 14;
+    margin: 1 0 0 0;
 }
 #provider-row {
     height: auto;

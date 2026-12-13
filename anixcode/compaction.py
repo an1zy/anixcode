@@ -59,9 +59,16 @@ def estimate_tokens(messages: list[dict[str, Any]]) -> int:
     return sum(_message_chars(m) for m in messages) // 3
 
 
+_SYNTHETIC_USER_PREFIXES = (
+    SUMMARY_PREFIX,
+    "[The user undid ",
+    "[The user re-applied ",
+)
+
+
 def _user_turn_starts(messages: list[dict[str, Any]]) -> list[int]:
     return [i for i, m in enumerate(messages)
-            if m.get("role") == "user" and not content_text(m.get("content")).startswith(SUMMARY_PREFIX)]
+            if m.get("role") == "user" and not content_text(m.get("content")).startswith(_SYNTHETIC_USER_PREFIXES)]
 
 
 def _prune_images(content: list[Any]) -> tuple[list[Any], int]:

@@ -142,6 +142,8 @@ The set follows Claude Code and OpenCode.
 | `/btw <question>` | quick side question using current context without modifying session history (works while the agent runs) |
 | `/browser [url\|close]` | open or toggle the built-in headless browser pane inside ANIX Code |
 | `/skills` | list discovered project and global `SKILL.md` skills |
+| `/agents` | list subagent profiles (`research`, `reviewer`, `coder` + `.anixcode/agents/*.md`) |
+| `/diagnostics [on\|off\|file]` | toggle or run post-edit LSP / linter auto-diagnostics |
 | `/reasoning [off\|low\|medium\|high]` | set model reasoning effort |
 | `/image [path\|clear]`, `/img` | attach an image from clipboard or file, or clear attachments |
 | `/language` | interface language: Русский / English (after a restart) |
@@ -174,6 +176,8 @@ anixcode run "fix the failing test" -y      # -y: allow everything without askin
 anixcode run -i screen.png "fix the layout" # attach one or more images
 anixcode connect                             # connect a model from the console
 anixcode models                              # list the provider's models
+anixcode serve --port 4096                   # local HTTP/SSE runtime with Web UI & /openapi.json
+anixcode attach http://127.0.0.1:4096        # attach a thin terminal client to a running server
 ```
 
 ## Tools
@@ -187,7 +191,7 @@ anixcode models                              # list the provider's models
 | `write` | new file or full rewrite |
 | `bash` | commands: tests, git, builds with live streaming output (PowerShell on Windows) |
 | `browser`, `web_fetch` | built-in headless browser (Playwright Chromium / HTTP) & page reader inside ANIX Code |
-| `subagent`, `todo` | isolated read-only research subagent and live task checklist |
+| `subagent`, `todo` | parallel subagents with live step streaming, custom profiles & isolated `git worktree`; live task checklist |
 
 File tools never leave the project folder. Edits and commands need approval unless full access is on.
 Fine-tuning in `settings.json`: `"permissions": {"edit": "ask", "exec": "ask"}` (`ask` / `allow` / `deny`).
@@ -241,6 +245,9 @@ anixcode/
   agent.py        the agent loop, approvals, Build/Plan modes, undo/redo
   tools/          read, ls, glob, grep, edit, write, bash
   mcp.py          MCP client (stdio + Streamable HTTP)
+  diagnostics.py  auto-diagnostics: instant AST/JSON/TOML + stdlib LSP client + CLI linters
+  subagents.py    custom subagent profiles (.anixcode/agents/*.md) & isolated git worktrees
+  server.py       local HTTP/SSE runtime, OpenAPI 3.1, built-in Web UI & attach client
   prompts.py      system prompt + AGENTS.md
   storage.py      sessions and file snapshots in SQLite
   checkpoints.py  file snapshots for /undo

@@ -420,27 +420,144 @@ class ThemeScreen(ModalScreen[str | None]):
 
 
 class SessionsScreen(ModalScreen[str | None]):
-    BINDINGS = [("escape", "close", tr("Закрыть"))]
+    """Interactive chat switcher: live search, current chat indicator, create new, delete, all-projects toggle."""
 
-    def __init__(self, sessions: list) -> None:
+    BINDINGS = [
+        ("escape", "close", tr("Закрыть")),
+        ("delete", "delete_selected", tr("Удалить")),
+    ]
+
+    def __init__(self, sessions: list, current_id: str = "", on_delete=None,
+                 all_sessions: list | None = None) -> None:
         super().__init__()
-        self.sessions = sessions
+        self._project_sessions = list(sessions)
+        self._all_sessions = list(all_sessions) if all_sessions is not None else list(sessions)
+        self._current_id = current_id
+        self._on_delete = on_delete
+        self._show_all = False
+        self._filtered: list = []
+
+    def _source_list(self) -> list:
+        return self._all_sessions if self._show_all else self._project_sessions
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
-            yield Label(tr("Сессии в этой папке"), classes="dialog-title")
-            if not self.sessions:
-                yield Label(tr("Пока пусто."), classes="hint")
-            else:
-                yield OptionList(*[
-                    f"{datetime.fromtimestamp(s.updated):%d.%m %H:%M}  {s.title}" for s in self.sessions
-                ], id="session-list")
-            yield Label(tr("Enter — открыть, Esc — закрыть"), classes="hint")
+            yield Label(tr("Чаты и сессии"), classes="dialog-title")
+            yield Input(placeholder=tr("Поиск чата по названию или модели…"), id="session-filter")
+            yield Static("", id="session-status", classes="hint")
+            yield OptionList(id="session-list")
+            with Horizontal(classes="buttons"):
+                yield Button(tr("Открыть"), id="sess-open", variant="primary")
+                yield Button(tr("＋ Новый чат"), id="sess-new")
+                if self._on_delete is not None:
+                    yield Button(tr("Удалить"), id="sess-del", variant="error")
+                if len(self._all_sessions) > len(self._project_sessions):
+                    yield Button(tr("Все проекты"), id="sess-scope")
+                yield Button(tr("Закрыть"), id="sess-close")
 
-    @on(OptionList.OptionSelected)
+    def on_mount(self) -> None:
+        self._render_list("")
+        self.query_one("#session-filter", Input).focus()
+
+    def _row_label(self, s) -> Text:
+        is_cur = s.id == self._current_id
+        ts = datetime.fromtimestamp(s.updated).strftime("%d.%m %H:%M")
+        cnt = getattr(s, "message_count", 0) or len(getattr(s, "messages", ()))
+        title = s.title or tr("Новая сессия")
+        out = Text()
+        out.append("● " if is_cur else "  ", style="bold green" if is_cur else "dim")
+        out.append(title[:46] + ("…" if len(title) > 46 else ""), style="bold" if is_cur else "")
+        meta_parts = [ts]
+        if cnt:
+            meta_parts.append(tr("{0} сообщ.", cnt))
+        if s.model:
+            meta_parts.append(s.model)
+        if self._show_all and s.cwd:
+            meta_parts.append(Path(s.cwd).name or s.cwd)
+        out.append("   " + " · ".join(meta_parts), style="dim")
+        return out
+
+    def _render_list(self, query: str) -> None:
+        q = query.strip().lower()
+        src = self._source_list()
+        self._filtered = [
+            s for s in src
+            if not q or q in (s.title or "").lower() or q in (s.model or "").lower() or q in (s.cwd or "").lower()
+        ]
+        box = self.query_one("#session-list", OptionList)
+        box.clear_options()
+        for s in self._filtered:
+            box.add_option(self._row_label(s))
+        status = self.query_one("#session-status", Static)
+        if not self._filtered:
+            status.update(tr("Чатов не найдено. Нажмите «＋ Новый чат» или Esc."))
+        else:
+            status.update(tr("Чатов: {0} · ↑↓ выбрать · Enter открыть · Del удалить", len(self._filtered)))
+            ids = [s.id for s in self._filtered]
+            box.highlighted = ids.index(self._current_id) if (self._current_id in ids and not q) else 0
+
+    def _selected_session(self):
+        box = self.query_one("#session-list", OptionList)
+        if self._filtered and box.highlighted is not None and 0 <= box.highlighted < len(self._filtered):
+            return self._filtered[box.highlighted]
+        return None
+
+    @on(Input.Changed, "#session-filter")
+    def _filter_changed(self, event: Input.Changed) -> None:
+        self._render_list(event.value)
+
+    @on(Input.Submitted, "#session-filter")
+    def _filter_submitted(self) -> None:
+        self._open_selected()
+
+    @on(OptionList.OptionSelected, "#session-list")
     def _picked(self, event: OptionList.OptionSelected) -> None:
-        self.dismiss(self.sessions[event.option_index].id)
+        if 0 <= event.option_index < len(self._filtered):
+            self.dismiss(self._filtered[event.option_index].id)
 
+    def _open_selected(self) -> None:
+        s = self._selected_session()
+        if s is not None:
+            self.dismiss(s.id)
+
+    def on_key(self, event) -> None:
+        if event.key in ("down", "up") and self._filtered:
+            box = self.query_one("#session-list", OptionList)
+            if event.key == "down":
+                box.action_cursor_down()
+            else:
+                box.action_cursor_up()
+            event.stop()
+            event.prevent_default()
+
+    @on(Button.Pressed, "#sess-open")
+    def _btn_open(self) -> None:
+        self._open_selected()
+
+    @on(Button.Pressed, "#sess-new")
+    def _btn_new(self) -> None:
+        self.dismiss("__new__")
+
+    @on(Button.Pressed, "#sess-del")
+    def action_delete_selected(self) -> None:
+        if self._on_delete is None:
+            return
+        s = self._selected_session()
+        if s is None:
+            return
+        if self._on_delete(s.id):
+            self._project_sessions = [x for x in self._project_sessions if x.id != s.id]
+            self._all_sessions = [x for x in self._all_sessions if x.id != s.id]
+            self._render_list(self.query_one("#session-filter", Input).value)
+
+    @on(Button.Pressed, "#sess-scope")
+    def _btn_scope(self) -> None:
+        self._show_all = not self._show_all
+        btn = self.query_one("#sess-scope", Button)
+        btn.label = tr("Только этот проект") if self._show_all else tr("Все проекты")
+        self._render_list(self.query_one("#session-filter", Input).value)
+
+    @on(Button.Pressed, "#sess-close")
     def action_close(self) -> None:
         self.dismiss(None)
 
@@ -458,8 +575,9 @@ HELP = tr("""\
 | `Ctrl+P` | выбрать проект (папку / репозиторий), клонировать с GitHub |
 | `F2` | полный доступ вкл/выкл (агент не спрашивает разрешения) |
 | `Ctrl+O` | модель и API-ключ |
-| `Ctrl+N` | новая сессия |
-| `Ctrl+S` | прошлые сессии |
+| `Ctrl+N` | новый чат |
+| `Ctrl+S` | переключение между чатами (поиск, удаление, все проекты) |
+| `Alt+←` / `Alt+→` | быстро перелистать предыдущий / следующий чат |
 | `Ctrl+T` | выбрать тему |
 | `Alt+V` | вставить фото из буфера обмена (скриншот или файл) |
 | `Ctrl+Q` | выход |

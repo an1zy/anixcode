@@ -42,6 +42,7 @@ class Settings:
     command_allow: list[str] = field(default_factory=list)  # shell patterns always allowed (e.g. "pytest*")
     command_deny: list[str] = field(default_factory=list)  # shell patterns always blocked (even in full_access)
     hooks: dict[str, str] = field(default_factory=dict)  # e.g. {"post_edit": "ruff check {path}"}
+    auto_diagnostics: bool = True  # automatic LSP + syntax/linter feedback after edit/write
     goal_max_rounds: int = 8  # auto-continuation rounds for /goal
     language: str = ""  # "ru" | "en"; empty = system language (applied on restart)
     context_window: int = 0  # model context size in tokens; 0 = guess from the model name
@@ -108,6 +109,7 @@ def load_settings(base: Path | None = None) -> Settings:
         s.prune_at_tokens = 55_000
     s.hooks = {str(k): str(v) for k, v in (s.hooks.items() if isinstance(s.hooks, dict) else [])
                if isinstance(k, str) and isinstance(v, str)}
+    s.auto_diagnostics = bool(s.auto_diagnostics)
     if s.reasoning_effort not in ("", "low", "medium", "high"):
         s.reasoning_effort = ""
     return s

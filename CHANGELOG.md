@@ -1,5 +1,29 @@
 # Изменения
 
+## 0.15.0
+
+- **Авто-диагностика и LSP-петля** (`anixcode/diagnostics.py`, `/diagnostics`):
+  - Мгновенная проверка синтаксиса (`.py` через `ast`, `.json`, `.toml` за 0 мс), ленивый stdlib JSON-RPC 2.0 LSP-клиент (`basedpyright`, `pyright`, `typescript-language-server`, `gopls`, `rust-analyzer`, `clangd`) и быстрый фоллбэк на `ruff` / `node --check` / `tsc` / `go vet`
+  - Ошибки и предупреждения автоматически добавляются в ответ `edit`/`write`/`multi_edit`, чтобы модель исправляла баги на следующем же шаге; список найденных чекеров виден в `/doctor` и `/diagnostics`
+- **Субагенты 2.0** (`anixcode/subagents.py`, `/agents`):
+  - Встроенные профили (`research`, `reviewer`, `coder`) + пользовательские и проектные роли в `.anixcode/agents/*.md`
+  - Живой стриминг шагов субагента в `ToolCard` (в том числе при параллельном запуске нескольких субагентов)
+  - Изолированные пишущие субагенты в временных `git worktree` — правят и прогоняют тесты без влияния на основное рабочее дерево и возвращают проверенный unified diff
+- **Client-Server рантайм, OpenAPI 3.1 и встроенный Web UI** (`anixcode/server.py`):
+  - `anixcode serve` поднимает локальный HTTP/SSE сервер без новых зависимостей с `/openapi.json`, встроенным Web UI (`GET /`), интерактивными разрешениями `/permissions/{id}`, `/undo`, `/redo`, `/rewind`, `/fork`, `/abort` и опциональной Bearer-авторизацией
+  - `anixcode attach` подключает тонкий консольный клиент к запущенному серверу
+- **Переключение между чатами (TUI, Web UI, `attach`)**:
+  - Кликабельный чип текущего чата в шапке TUI, обновлённый переключатель `Ctrl+S` / `/chats` с живым поиском, созданием нового чата, удалением (`Del`) и переключателем «Все проекты»
+  - Мгновенное перелистывание чатов по `Alt+←` / `Alt+→`, команды `/chat [prev|next|поиск]` и `/rename <название>`, автоочистка пустых неиспользованных сессий
+  - Левый сайдбар чатов в Web UI (`anixcode serve`) + `PATCH`/`DELETE /sessions/{id}` и `/chats` / `/chat <n>` / `/new` в `anixcode attach`
+- **Надёжность, кэш, безопасность и скорость TUI**:
+  - Убрана мутация старых сообщений `dedupe_reads` на каждом шаге — префиксный KV/prompt-кэш больше не сбрасывается при повторном чтении файлов
+  - Починен Anthropic Extended Thinking при многошаговых вызовах инструментов: сохраняются `signature_delta`, `thinking` и `redacted_thinking` блоки
+  - Исправлен стек `/undo` ↔ `/redo` ↔ `/undo` (снапшот возвращается в SQLite) и добавлено сохранение связей ходов в БД — `/rewind` теперь откатывает файлы даже после перезапуска
+  - Закрыта уязвимость тихого запуска `` !`cmd` `` в проектных `.anixcode/commands/*.md` — теперь запрашивается разрешение через `PermissionBar` с проверкой `danger.py` и `command_deny`
+  - Коалесинг скролла и троттлинг рендера `ToolCard`/`ReasoningBlock` при быстром стриминге в TUI
+  - Автоподхват ключей из переменных окружения (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`…) и новый провайдер **GitHub Models** (`GITHUB_TOKEN` / `gh auth token`)
+
 ## 0.14.3
 
 - Полировка интерфейса и чистка кода:

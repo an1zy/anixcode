@@ -8,6 +8,7 @@ from datetime import date
 from pathlib import Path
 
 from .settings import config_dir
+from .subagents import agents_section
 from .tools import shell_name
 
 BASE = """You are ANIX Code, an AI coding agent working inside the user's project.
@@ -140,7 +141,7 @@ def skills_section(root: Path, global_dir: Path | None = None) -> str:
 
 
 def system_prompt(root: Path, mode: str, goal: str = "", global_dir: Path | None = None,
-                  eco: bool = False) -> str:
+                  eco: bool = False, is_subagent: bool = False, extra_directive: str = "") -> str:
     """Keep static sections first for maximum KV/prompt-cache hit rate across mode/goal switches."""
     static_env = (
         f"\n# Environment\n- Project folder: {root}\n- OS: {platform.system()} {platform.release()}\n"
@@ -149,13 +150,17 @@ def system_prompt(root: Path, mode: str, goal: str = "", global_dir: Path | None
     dynamic_env = f"- Git repository: {_git_info(root)}\n- Today: {date.today().isoformat()}\n"
     extra = (GOAL_DIRECTIVE + f"\nActive goal: {goal}\n") if goal else ""
     eco_sec = ECO_DIRECTIVE if eco else ""
+    role_sec = f"\n# Role Directive\n{extra_directive.strip()}\n" if extra_directive.strip() else ""
+    sub_sec = "" if is_subagent else agents_section(root, global_dir)
     return (
         BASE
         + project_rules(root, global_dir)
         + skills_section(root, global_dir)
+        + sub_sec
         + static_env
         + dynamic_env
         + (PLAN if mode == "plan" else BUILD)
+        + role_sec
         + extra
         + eco_sec
     )

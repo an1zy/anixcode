@@ -3,6 +3,7 @@ from __future__ import annotations
 from ..i18n import tr
 
 import re
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -362,9 +363,14 @@ class ReasoningBlock(Static):
         self._think_text = ""
         self._think_done = False
         self._think_open = False
+        self._last_render = 0.0
 
     def append(self, chunk: str) -> None:
         self._think_text += chunk
+        now = time.monotonic()
+        if now - self._last_render < 0.06:
+            return
+        self._last_render = now
         tail = " ".join(self._think_text[-300:].split())
         self.update(Text(f"· {tail}"))
 
@@ -397,11 +403,18 @@ class ToolCard(Vertical):
         self.tool_body = VerticalScroll(classes="tool-body")
         self.tool_output = Static()
         self._streamed_chunks: list[str] = []
+        self._last_output_render = 0.0
         self._set_header("◌", "")
 
     def append_output(self, chunk: str) -> None:
-        """Stream live command output into the card while running."""
+        """Stream live command or subagent output into the card (throttled to ~16fps)."""
         self._streamed_chunks.append(chunk)
+        if len(self._streamed_chunks) > 400:
+            self._streamed_chunks = ["".join(self._streamed_chunks)[-24_000:]]
+        now = time.monotonic()
+        if now - self._last_output_render < 0.06 and len(self._streamed_chunks) > 1:
+            return
+        self._last_output_render = now
         joined = "".join(self._streamed_chunks)
         lines = joined.splitlines()
         tail = "\n".join(lines[-80:])

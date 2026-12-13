@@ -16,6 +16,7 @@ from . import compaction
 from .airpc import AirpcReporter
 from .checkpoints import Checkpoints
 from .danger import check_command, match_command_pattern, sensitive_file_reason
+from .diagnostics import DiagnosticsManager
 from .i18n import tr
 from .images import MAX_IMAGES_PER_MESSAGE, ImageAttachment, build_user_content
 from .llm import (
@@ -26,6 +27,7 @@ from .mentions import expand_image_mentions, expand_mentions
 from .prompts import BTW_PROMPT, project_rules, skills_section, system_prompt
 from .settings import Settings, load_project_hooks
 from .storage import Session
+from .subagents import BUILTIN_AGENTS, AgentProfile, IsolatedWorktree, get_agent_profile
 from .tools import Tool, ToolContext, ToolError, ToolResult, default_tools
 from .tools.base import truncate
 
@@ -158,18 +160,22 @@ async def _deny_all(_req: PermissionRequest) -> Decision:
 
 
 class SubagentTool(Tool):
-    """Delegate read-only codebase research/analysis to an isolated subagent with its own context."""
+    """Delegate research, code review, or isolated git-worktree coding to a specialized subagent."""
 
     name = "subagent"
     kind = "read"
     description = (
-        "Launch an isolated read-only subagent to research the codebase or analyze a topic without "
-        "filling the main conversation context. Returns only the subagent's concise final summary."
+        "Launch an isolated subagent with its own context window (multiple calls run in parallel). "
+        "Supports built-in profiles ('research' [read-only, default], 'reviewer' [read-only], "
+        "'coder' [isolated git worktree with edit/test access returning a verified diff]) as well as "
+        "custom profiles from .anixcode/agents/*.md."
     )
     parameters = {
         "type": "object",
         "properties": {
-            "task": {"type": "string", "description": "Clear, specific research or analysis task for the subagent"},
+            "task": {"type": "string", "description": "Clear, specific task for the subagent"},
+            "agent": {"type": "string", "description": "Optional profile name: research, reviewer, coder, or custom"},
+            "worktree": {"type": "boolean", "description": "Run in an isolated temporary git worktree (enables edits)"},
         },
         "required": ["task"],
     }
@@ -178,45 +184,117 @@ class SubagentTool(Tool):
         self._parent = parent
 
     def title(self, args: dict[str, Any]) -> str:
+        role = str(args.get("agent") or "").strip()
         task = " ".join(str(args.get("task") or "").split())
-        return f"subagent {task[:70]}" if task else "subagent"
+        prefix = f"subagent:{role}" if role else "subagent"
+        return f"{prefix} {task[:65]}" if task else prefix
+
+    def _resolve_profile(self, args: dict[str, Any], root: Path) -> AgentProfile:
+        req_name = str(args.get("agent") or "").strip()
+        if req_name:
+            prof = get_agent_profile(req_name, root)
+            if prof is None:
+                raise ToolError(f"Unknown subagent profile '{req_name}'.")
+            return prof
+        if args.get("worktree"):
+            return next(p for p in BUILTIN_AGENTS if p.name == "coder")
+        return BUILTIN_AGENTS[0]  # research (read-only, fast model)
+
+    def _resolve_model(self, profile: AgentProfile) -> str:
+        spec = profile.model.strip()
+        if not spec or spec.lower() in ("fast", "small"):
+            return self._parent.fast_model
+        if spec.lower() == "main":
+            return self._parent.model
+        return spec
 
     async def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         task = str(args.get("task") or "").strip()
         if not task:
             raise ToolError("Parameter 'task' is required.")
-        read_tools = {k: v for k, v in self._parent.tools.items() if v.kind == "read" and k != "subagent"}
-        sub_model = self._parent.fast_model
+        profile = self._resolve_profile(args, ctx.root)
+        use_worktree = bool(args.get("worktree")) or profile.worktree or profile.mode == "write"
+        if use_worktree and self._parent.mode == "plan":
+            raise ToolError("Write/worktree subagents are not allowed in Plan mode.")
+
+        sub_model = self._resolve_model(profile)
+        step_cap = profile.max_steps
+        if self._parent.settings.max_steps > 0:
+            step_cap = min(step_cap, self._parent.settings.max_steps)
+
+        if use_worktree:
+            base_tools = {k: v for k, v in default_tools().items() if k != "subagent"}
+        else:
+            base_tools = {k: v for k, v in self._parent.tools.items() if v.kind == "read" and k != "subagent"}
+        if profile.tools:
+            allowed = set(profile.tools)
+            base_tools = {k: v for k, v in base_tools.items() if k in allowed}
+
         sub_settings = Settings(
             provider=self._parent.settings.provider,
             model=sub_model,
             small_model=self._parent.settings.small_model,
             eco_mode=self._parent.settings.eco_mode,
-            max_steps=15 if self._parent.settings.max_steps <= 0 else min(15, self._parent.settings.max_steps),
+            max_steps=step_cap,
             context_window=self._parent.settings.context_window,
             protect_secrets=self._parent.settings.protect_secrets,
-            full_access=self._parent.settings.full_access,
+            # Inside a disposable worktree, file edits do not touch the main repo; still guard dangerous shell cmds
+            full_access=True if use_worktree else self._parent.settings.full_access,
+            confirm_dangerous=True if use_worktree else self._parent.settings.confirm_dangerous,
+            command_allow=list(self._parent.settings.command_allow),
+            command_deny=list(self._parent.settings.command_deny),
+            auto_diagnostics=self._parent.settings.auto_diagnostics,
         )
-        sub_agent = Agent(
-            self._parent.client, sub_model, ctx.root, sub_settings,
-            ask=self._parent.ask, tools=read_tools, provider=self._parent.provider,
-            is_subagent=True,
-        )
-        sub_agent.mode = "plan"
-        sub_agent.ctx.browser = ctx.browser
-        sub_session = Session(id="subagent", cwd=str(ctx.root), model=sub_model)
-        chunks: list[str] = []
-        steps = 0
-        error_msg = ""
-        async for ev in sub_agent.run(sub_session, task):
-            if isinstance(ev, TextDelta):
-                chunks.append(ev.text)
-            elif isinstance(ev, ToolStarted):
-                steps += 1
-            elif isinstance(ev, AgentError):
-                error_msg = ev.message
-        if sub_agent.ctx.browser is not None and ctx.browser is None:
-            ctx.browser = sub_agent.ctx.browser
+
+        emit = ctx.on_output
+
+        async def _execute_in(work_root: Path) -> tuple[list[str], int, str, Session]:
+            sub_agent = Agent(
+                self._parent.client, sub_model, work_root, sub_settings,
+                ask=self._parent.ask, tools=base_tools, provider=self._parent.provider,
+                is_subagent=True, extra_directive=profile.instructions,
+            )
+            sub_agent.mode = "build" if use_worktree else "plan"
+            sub_agent.ctx.browser = ctx.browser
+            sub_session = Session(id=f"subagent-{profile.name}", cwd=str(work_root), model=sub_model)
+            chunks: list[str] = []
+            steps = 0
+            error_msg = ""
+            try:
+                async for ev in sub_agent.run(sub_session, task):
+                    if isinstance(ev, TextDelta):
+                        chunks.append(ev.text)
+                    elif isinstance(ev, ToolStarted):
+                        steps += 1
+                        if emit is not None:
+                            emit(f"[{profile.name} · {steps}] {ev.title}\n")
+                    elif isinstance(ev, ToolFinished) and ev.result.error and emit is not None:
+                        first_ln = ev.result.output.splitlines()[0][:120] if ev.result.output else "error"
+                        emit(f"  ✗ {first_ln}\n")
+                    elif isinstance(ev, AgentError):
+                        error_msg = ev.message
+            finally:
+                if sub_agent.ctx.browser is not None and ctx.browser is None:
+                    ctx.browser = sub_agent.ctx.browser
+                await sub_agent.diagnostics.close() if sub_agent.diagnostics is not None else None
+            return chunks, steps, error_msg, sub_session
+
+        diff_text = ""
+        added = removed = 0
+        changed_files: list[str] = []
+        if use_worktree:
+            try:
+                wt = IsolatedWorktree(ctx.root)
+                async with wt as wt_root:
+                    if emit is not None:
+                        emit(f"[{profile.name}] isolated git worktree ready\n")
+                    chunks, steps, error_msg, sub_session = await _execute_in(wt_root)
+                    diff_text, added, removed, changed_files = await wt.collect_diff()
+            except RuntimeError as e:
+                raise ToolError(str(e)) from None
+        else:
+            chunks, steps, error_msg, sub_session = await _execute_in(ctx.root)
+
         # Fold subagent token/cost usage into parent session so /cost and /budget stay accurate
         parent_session = self._parent._active_session
         if parent_session is not None:
@@ -228,21 +306,29 @@ class SubagentTool(Tool):
         if error_msg and not chunks:
             return ToolResult(f"Subagent error: {error_msg}", title=tr("ошибка"), error=True)
         out = "".join(chunks).strip() or "(subagent returned no text)"
-        limit = 10_000 if self._parent.settings.eco_mode else 18_000
-        return ToolResult(truncate(out, limit=limit), title=tr("{0} шагов", steps))
+        if diff_text:
+            file_list = ", ".join(changed_files)
+            out += f"\n\n[worktree diff: {file_list} (+{added} -{removed})]\n```diff\n{diff_text}\n```"
+        limit = 12_000 if self._parent.settings.eco_mode else 22_000
+        badge = tr("{0} · {1} шагов", profile.name, steps) if profile.name != "research" else tr("{0} шагов", steps)
+        return ToolResult(
+            truncate(out, limit=limit), title=badge,
+            diff=diff_text or None, added=added, removed=removed,
+        )
 
 
 class Agent:
     def __init__(self, client: ChatClient, model: str, root: Path, settings: Settings | None = None,
                  ask: AskPermission | None = None, tools: dict[str, Tool] | None = None,
                  reporter: AirpcReporter | None = None, provider: str = "",
-                 is_subagent: bool = False) -> None:
+                 is_subagent: bool = False, extra_directive: str = "") -> None:
         self.client = client
         self.model = model
         self.provider = provider
         self.settings = settings or Settings()
         self.ask = ask or _deny_all
         self.is_subagent = is_subagent
+        self.extra_directive = extra_directive
         base_tools = dict(tools) if tools is not None else default_tools()
         if not is_subagent and "subagent" not in base_tools:
             base_tools["subagent"] = SubagentTool(self)
@@ -257,6 +343,14 @@ class Agent:
         self.last_args: dict[str, Any] = {}  # arguments of the tool call being started (for the UI)
         self.active_goal: str = ""
         self._prompt_msg_count: int = 0  # len(session.messages) when last_prompt_tokens was measured
+        self.diagnostics: DiagnosticsManager | None = None if is_subagent else DiagnosticsManager(self.ctx.root)
+
+    async def aclose(self) -> None:
+        """Clean up background resources (LSP servers, headless browser)."""
+        if self.diagnostics is not None:
+            await self.diagnostics.close()
+        if self.ctx.browser is not None:
+            await self.ctx.browser.close()
 
     @property
     def fast_model(self) -> str:
@@ -387,12 +481,17 @@ class Agent:
 
         restored_paths: list[Path] = []
         deleted_paths: list[Path] = []
-        history = self._turn_history.get(session.id, [])
+        if session.store is not None:
+            history = session.store.turn_links(session.id)
+        else:
+            history = self._turn_history.get(session.id, [])
         affected = [turn_id for msg_idx, turn_id in history if msg_idx >= cut]
         if affected:
             min_turn = min(affected)
             restored_paths, deleted_paths = self.checkpoints(session).undo_since(min_turn)
             self._turn_history[session.id] = [(mi, tid) for mi, tid in history if mi < cut]
+        if session.store is not None:
+            session.store.drop_turn_links_from(session.id, cut)
         for p in (*restored_paths, *deleted_paths):
             self.ctx.read_files.pop(p, None)
         return RewindResult(
@@ -488,6 +587,8 @@ class Agent:
         cps = self.checkpoints(session)
         turn = cps.new_turn()
         self._turn_history.setdefault(session.id, []).append((user_msg_idx, turn))
+        if session.store is not None:
+            session.store.add_turn_link(session.id, user_msg_idx, turn)
         self.ctx.before_write = lambda p: cps.snapshot(turn, p)
         self.ctx.eco_mode = self.settings.eco_mode
         active_model = self.model
@@ -510,6 +611,7 @@ class Agent:
         tried_models: set[str] = {cur_model}
         system = {"role": "system", "content": system_prompt(
             self.ctx.root, self.mode, goal=self.active_goal, eco=self.settings.eco_mode,
+            is_subagent=self.is_subagent, extra_directive=self.extra_directive,
         )}
         overflow_retried = False
         gave_up = False  # compaction could not shrink the history: don't retry every step
@@ -590,6 +692,8 @@ class Agent:
                     session.last_prompt_tokens = completion.usage.prompt
                     self._prompt_msg_count = len(session.messages)
             message: dict[str, Any] = {"role": "assistant", "content": completion.text or None}
+            if completion.thinking_blocks:
+                message["thinking_blocks"] = completion.thinking_blocks
             if completion.tool_calls:
                 if completion.reasoning:
                     message["reasoning_content"] = completion.reasoning
@@ -621,21 +725,16 @@ class Agent:
         yield AgentError(tr('Агент сделал {0} шагов и остановился. Напишите «продолжай».', self.settings.max_steps))
 
     async def _maybe_compact(self, session: Session, limit: float, gave_up: bool) -> tuple[bool, list[AgentEvent]]:
-        # Always deduplicate superseded read() results (free, zero API calls)
-        deduped = compaction.dedupe_reads(session.messages)
-        if deduped > 0:
-            session.last_prompt_tokens = 0
-            self._prompt_msg_count = 0
-            if session.store:
-                session.store.replace_messages(session)
-
-        # Cheap micro-pruning for large-window models before hitting 80% full compaction
-        prune_cap = 32_000 if self.settings.eco_mode else int(self.settings.prune_at_tokens or 0)
+        # Never mutate older messages on normal steps: prefix mutations invalidate KV/prompt caches
+        # on Anthropic, OpenAI, DeepSeek, and Gemini. Only batch dedupe + prune when crossing a cap.
+        prune_cap = int(self.settings.prune_at_tokens or 0)
         cur_toks = self.context_tokens(session)
         if prune_cap > 0 and cur_toks > prune_cap and cur_toks <= limit:
             before = compaction.estimate_tokens(session.messages)
             min_chars = 1000 if self.settings.eco_mode else 1500
-            if compaction.prune(session.messages, keep_turns=2, min_chars=min_chars) > 0:
+            saved = compaction.dedupe_reads(session.messages)
+            saved += compaction.prune(session.messages, keep_turns=2, min_chars=min_chars)
+            if saved > 0:
                 after = compaction.estimate_tokens(session.messages)
                 session.last_prompt_tokens = 0
                 self._prompt_msg_count = 0
@@ -694,7 +793,49 @@ class Agent:
                         if tool is not None:
                             self.reporter.send("tool", model=self.model)
                         parsed.append((c, tool, args, bad))
-                    results = await asyncio.gather(*(self._run_tool(t, c, a, b) for c, t, a, b in parsed))
+                    if any(c.name == "subagent" for c, _, _, _ in parsed):
+                        # Run parallel batch with live per-call streaming queue so parallel subagents show real-time progress
+                        q: asyncio.Queue[tuple[str, str, str] | None] = asyncio.Queue()
+
+                        async def _run_one(c: ToolCall, t: Tool | None, a: dict[str, Any], b: str) -> ToolResult:
+                            if c.name == "subagent" and t is not None and not b:
+                                local_ctx = ToolContext(
+                                    self.ctx.root, read_files=self.ctx.read_files,
+                                    before_write=self.ctx.before_write,
+                                    on_output=lambda chunk, cid=c.id, nm=c.name: q.put_nowait((cid, nm, chunk)),
+                                    browser=self.ctx.browser, eco_mode=self.ctx.eco_mode,
+                                )
+                                try:
+                                    res = await t.run(a, local_ctx)
+                                    if local_ctx.browser is not None and self.ctx.browser is None:
+                                        self.ctx.browser = local_ctx.browser
+                                    return res
+                                except ToolError as e:
+                                    return ToolResult(f"Error: {e}", title=t.title(a), error=True)
+                                except Exception as e:
+                                    return ToolResult(f"Error: {type(e).__name__}: {e}", title=t.title(a), error=True)
+                            return await self._run_tool(t, c, a, b)
+
+                        async def _gather_all() -> list[ToolResult]:
+                            try:
+                                return list(await asyncio.gather(*(_run_one(c, t, a, b) for c, t, a, b in parsed)))
+                            finally:
+                                q.put_nowait(None)
+
+                        task = asyncio.create_task(_gather_all())
+                        try:
+                            while True:
+                                item = await q.get()
+                                if item is None:
+                                    break
+                                cid, nm, chunk = item
+                                yield ToolOutputDelta(cid, nm, chunk), None
+                            results = await task
+                        except BaseException:
+                            task.cancel()
+                            raise
+                    else:
+                        results = await asyncio.gather(*(self._run_tool(t, c, a, b) for c, t, a, b in parsed))
                     for (c, _t, _a, _b), res in zip(parsed, results, strict=True):
                         session.add({"role": "tool", "tool_call_id": c.id, "content": res.output})
                         yield ToolFinished(c.id, c.name, res), c.id
@@ -720,8 +861,8 @@ class Agent:
         if tool is not None:
             self.reporter.send("tool", model=self.model)
 
-        # Stream live output chunks for bash
-        if call.name == "bash" and tool is not None and not bad_args:
+        # Stream live output chunks for bash and subagent
+        if call.name in ("bash", "subagent") and tool is not None and not bad_args:
             queue: asyncio.Queue[str | None] = asyncio.Queue()
             prev_cb = self.ctx.on_output
             self.ctx.on_output = queue.put_nowait
@@ -750,12 +891,24 @@ class Agent:
         if call.name == "todo" and not result.error:
             yield TodosUpdated(list(self.ctx.todos))
 
-        # Optional post_edit hook
+        # Automatic LSP + syntax/linter diagnostics + optional post_edit hook
         if call.name in ("edit", "write", "multi_edit") and not result.error:
-            hook_out = await self._run_post_edit_hook(str(args.get("path") or ""))
+            rel_path = str(args.get("path") or "")
+            extras: list[str] = []
+            if self.settings.auto_diagnostics and self.diagnostics is not None and rel_path:
+                try:
+                    edited_path = self.ctx.resolve(rel_path)
+                    diag_out = await self.diagnostics.check_file(edited_path)
+                    if diag_out:
+                        extras.append(f"[diagnostics]\n{diag_out}")
+                except Exception:
+                    pass
+            hook_out = await self._run_post_edit_hook(rel_path)
             if hook_out:
+                extras.append(f"[post_edit hook]\n{hook_out}")
+            if extras:
                 result = ToolResult(
-                    f"{result.output}\n\n[post_edit hook]\n{hook_out}",
+                    f"{result.output}\n\n" + "\n\n".join(extras),
                     title=result.title, diff=result.diff, error=result.error,
                     added=result.added, removed=result.removed,
                 )

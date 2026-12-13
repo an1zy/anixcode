@@ -16,8 +16,8 @@ class Checkpoints:
         self.session = session
         self._mem: dict[int, dict[str, tuple[bool, bytes]]] = {}
         self._last_turn = 0
-        # states replaced by /undo, newest last: [(path, existed, content)] per undo
-        self._redo: list[list[tuple[str, bool, bytes]]] = []
+        # states replaced by /undo, newest last: (turn, after_files, before_files)
+        self._redo: list[tuple[int, list[tuple[str, bool, bytes]], list[tuple[str, bool, bytes]]]] = []
 
     def new_turn(self) -> int:
         self._redo.clear()  # a new change makes old redo states meaningless
@@ -54,7 +54,7 @@ class Checkpoints:
         for raw, _existed, _content in files:
             p = Path(raw)
             current.append((raw, p.is_file(), p.read_bytes() if p.is_file() else b""))
-        self._redo.append(current)
+        self._redo.append((turn, current, list(files)))
         for raw, existed, content in files:
             p = Path(raw)
             if existed:
@@ -107,11 +107,12 @@ class Checkpoints:
         return restored, deleted
 
     def redo_last(self) -> tuple[list[Path], list[Path]] | None:
-        """Re-apply what the latest /undo reverted. Returns (restored, deleted)."""
+        """Re-apply what the latest /undo reverted and restore its undo snapshot. Returns (restored, deleted)."""
         if not self._redo:
             return None
+        turn, after_files, before_files = self._redo.pop()
         restored, deleted = [], []
-        for raw, existed, content in self._redo.pop():
+        for raw, existed, content in after_files:
             p = Path(raw)
             if existed:
                 p.parent.mkdir(parents=True, exist_ok=True)
@@ -120,4 +121,11 @@ class Checkpoints:
             elif p.exists():
                 p.unlink()
                 deleted.append(p)
+        # Re-record the pre-turn snapshot so a subsequent /undo can revert this turn again
+        store = self.session.store
+        if store is not None:
+            for raw, existed, content in before_files:
+                store.add_snapshot(self.session.id, turn, raw, existed, content)
+        else:
+            self._mem[turn] = {raw: (existed, content) for raw, existed, content in before_files}
         return restored, deleted

@@ -23,15 +23,16 @@ from .settings import (
 from .storage import Store
 from .tools import default_tools
 
-COMMANDS = {"run", "connect", "models"}
+COMMANDS = {"run", "connect", "models", "serve", "attach"}
 
 
 def _client(settings, auth) -> LLMClient | AnthropicClient:
     p = providers.get(settings.provider, settings)
     cred = auth.get(settings.provider, Credentials())
-    return make_client(cred.base_url or p.base_url, cred.api_key,
+    keys = providers.resolve_api_keys(settings.provider, cred, settings)
+    return make_client(cred.base_url or p.base_url, keys[0] if keys else "",
                        provider=settings.provider, reasoning_effort=settings.reasoning_effort,
-                       api_keys=cred.all_keys())
+                       api_keys=keys)
 
 
 def cmd_tui(args: argparse.Namespace) -> int:
@@ -136,12 +137,34 @@ def cmd_run(args: argparse.Namespace) -> int:
     cmd_model_override = ""
     if prompt.startswith("/"):  # ready-made and own prompt commands work here too: anixcode run "/review"
         from . import commands
+        from .danger import check_command, match_command_pattern
 
         name, rest = commands.parse(prompt)
         cmd = commands.find(name, commands.all_commands(root, config_dir()))
         if cmd is None or cmd.template is None:
             print(tr('Команда /{0} работает только в интерфейсе или не существует.', name), file=sys.stderr)
             return 2
+        snippets = commands.shell_snippets(cmd.template, rest)
+        if snippets:
+            for snip in snippets:
+                if denied_pat := match_command_pattern(snip, settings.command_deny):
+                    print(tr("Команда заблокирована правилом command_deny: {0}", denied_pat), file=sys.stderr)
+                    return 2
+            if cmd.source == "project" and not args.yes and not settings.full_access:
+                if not sys.stdin.isatty():
+                    print(tr("Проектная команда /{0} содержит !`shell`-вставку; передайте -y чтобы разрешить.", name),
+                          file=sys.stderr)
+                    return 2
+                for snip in snippets:
+                    risk = check_command(snip, root)
+                    for why in risk.danger:
+                        print(f"\n\033[91m⚠ {why}\033[0m", file=sys.stderr)
+                    for why in risk.warnings:
+                        print(f"\033[93m! {why}\033[0m", file=sys.stderr)
+                    print(f"$ {snip}", file=sys.stderr)
+                ans = input(tr("Выполнить шелл-вставки из проектной команды /{0}? [y/N]: ", name)).strip().lower()
+                if not ans.startswith("y"):
+                    return 2
         prompt = commands.render(cmd.template, rest, root=root)
         cmd_model_override = cmd.model
 
@@ -226,8 +249,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 elif isinstance(ev, Compacted):
                     print(tr('\n· история сжата: ~{0} → ~{1} токенов', ev.before, ev.after), file=sys.stderr)
         finally:
-            if agent.ctx.browser is not None:
-                await agent.ctx.browser.close()
+            await agent.aclose()
             await mcp.close()
             await client.aclose()
             store.close()
@@ -239,6 +261,164 @@ def cmd_run(args: argparse.Namespace) -> int:
         return asyncio.run(go())
     except KeyboardInterrupt:
         return 130
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    from .server import AnixServer
+
+    settings, auth = load_settings(), load_auth()
+    if getattr(args, "provider", None):
+        settings.provider = args.provider
+    if getattr(args, "model", None):
+        settings.model = args.model
+    if not settings.ready:
+        print(tr("Сначала подключите модель: anixcode connect"), file=sys.stderr)
+        return 2
+    root = Path(args.folder or ".").resolve()
+    if not root.is_dir():
+        print(tr('Нет такой папки: {0}', root), file=sys.stderr)
+        return 2
+
+    async def go() -> int:
+        client = _client(settings, auth)
+        store = Store(config_dir() / "sessions.db")
+        mcp_cfg = {**settings.mcp_servers, **load_project_mcp(root)}
+        mcp = McpManager(mcp_cfg, root)
+        await mcp.start()
+        agent = Agent(client, settings.model, root, settings, reporter=AirpcReporter(settings.airpc),
+                      provider=settings.provider, tools=default_tools() | mcp.tools())
+        server = AnixServer(agent, store, host=args.host, port=args.port, token=args.token or "",
+                            mcp_summary=mcp.summary())
+        await server.start()
+        print(tr("ANIX Code сервер запущен: {0}", server.url), flush=True)
+        print(f"  Web UI:  {server.url}/", flush=True)
+        print(f"  OpenAPI: {server.url}/openapi.json", flush=True)
+        if server.token:
+            print(f"  Token:   {server.token}", flush=True)
+        try:
+            await server.serve_forever()
+        finally:
+            await server.close()
+            await agent.aclose()
+            await mcp.close()
+            await client.aclose()
+            store.close()
+        return 0
+
+    try:
+        return asyncio.run(go())
+    except KeyboardInterrupt:
+        return 0
+
+
+def cmd_attach(args: argparse.Namespace) -> int:
+    from .server import RemoteAnixClient
+
+    async def go() -> int:
+        client = RemoteAnixClient(args.url, token=args.token or "")
+        try:
+            health = await client.health()
+        except Exception as e:
+            print(tr("Не удаётся подключиться к серверу {0}: {1}", args.url, e), file=sys.stderr)
+            await client.aclose()
+            return 1
+        print(tr("Подключено к ANIX Code {0} · {1} ({2})", health.get("version", ""),
+                 health.get("model", ""), health.get("root", "")), flush=True)
+        session = await client.create_session()
+        sid = session["id"]
+        if args.prompt:
+            await _attach_turn(client, sid, args.prompt, auto_yes=args.yes)
+            await client.aclose()
+            return 0
+        print(tr("Введите задачу (/chats, /chat <n>, /new, /undo, /redo, /mode, /exit):"), flush=True)
+        mode = str(health.get("mode") or "build")
+        try:
+            while True:
+                try:
+                    line = (await asyncio.to_thread(input, f"\n[{mode}] > ")).strip()
+                except EOFError:
+                    break
+                if not line:
+                    continue
+                if line in ("/exit", "/quit"):
+                    break
+                if line in ("/chats", "/sessions"):
+                    rows = await client.list_sessions()
+                    for i, row in enumerate(rows, 1):
+                        mark = "●" if row["id"] == sid else " "
+                        print(f"  {mark} {i}. {row['title']} ({row.get('message_count', 0)} msg)")
+                    continue
+                if line == "/new":
+                    session = await client.create_session()
+                    sid = session["id"]
+                    print(tr("Новый чат: {0}", sid[:8]))
+                    continue
+                if line.startswith("/chat "):
+                    sel = line[6:].strip()
+                    rows = await client.list_sessions()
+                    target = None
+                    if sel.isdigit() and 1 <= int(sel) <= len(rows):
+                        target = rows[int(sel) - 1]
+                    else:
+                        target = next((r for r in rows if sel.lower() in r["title"].lower() or r["id"].startswith(sel)), None)
+                    if target:
+                        sid = target["id"]
+                        print(tr("Переключено на чат: {0}", target["title"]))
+                    else:
+                        print(tr("Чат «{0}» не найден.", sel))
+                    continue
+                if line == "/undo":
+                    r = await client.undo(sid)
+                    print(r)
+                    continue
+                if line == "/redo":
+                    r = await client.redo(sid)
+                    print(r)
+                    continue
+                if line == "/mode":
+                    mode = "plan" if mode == "build" else "build"
+                    await client.set_mode(sid, mode)
+                    print(f"mode: {mode}")
+                    continue
+                await _attach_turn(client, sid, line, auto_yes=args.yes)
+        finally:
+            await client.aclose()
+        return 0
+
+    try:
+        return asyncio.run(go())
+    except KeyboardInterrupt:
+        return 130
+
+
+async def _attach_turn(client: Any, sid: str, prompt: str, auto_yes: bool = False) -> None:
+    try:
+        async for ev, payload in client.stream_message(sid, prompt):
+            if ev == "text":
+                print(payload.get("text", ""), end="", flush=True)
+            elif ev == "tool_start":
+                print(f"\n· {payload.get('title', '')}", file=sys.stderr, flush=True)
+            elif ev == "tool_output":
+                print(payload.get("chunk", ""), end="", file=sys.stderr, flush=True)
+            elif ev == "tool_end" and payload.get("error"):
+                print(f"  ✗ {str(payload.get('output', '')).splitlines()[0]}", file=sys.stderr)
+            elif ev == "permission":
+                req_id = payload["request_id"]
+                if auto_yes:
+                    await client.resolve_permission(req_id, "once")
+                    continue
+                print(f"\n? {payload.get('title', '')}", file=sys.stderr)
+                if payload.get("preview"):
+                    print(payload["preview"], file=sys.stderr)
+                ans = (await asyncio.to_thread(input, tr("Разрешить? [y]es / [a]lways / [n]o: "))).strip().lower()
+                dec = {"y": "once", "a": "always"}.get(ans[:1], "deny")
+                await client.resolve_permission(req_id, dec)
+            elif ev == "error":
+                print(f"\n✗ {payload.get('message', '')}", file=sys.stderr)
+        print()
+    except KeyboardInterrupt:
+        await client.abort(sid)
+        print(tr("\n[остановлено]"), file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -264,6 +444,20 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--resume", default="", help=tr("продолжить сессию по её ID"))
         p.add_argument("-i", "--image", action="append", default=[], help=tr("прикрепить изображение (можно несколько)"))
         p.set_defaults(func=cmd_run)
+        ps = sub.add_parser("serve", help=tr("запустить локальный HTTP/SSE сервер с Web UI и OpenAPI"))
+        ps.add_argument("folder", nargs="?", help=tr("папка проекта (по умолчанию текущая)"))
+        ps.add_argument("--host", default="127.0.0.1", help=tr("адрес (по умолчанию 127.0.0.1)"))
+        ps.add_argument("--port", type=int, default=4096, help=tr("порт (по умолчанию 4096)"))
+        ps.add_argument("--token", default="", help=tr("Bearer-токен доступа"))
+        ps.add_argument("--provider", default="", help=tr("переопределить провайдера"))
+        ps.add_argument("--model", default="", help=tr("переопределить модель"))
+        ps.set_defaults(func=cmd_serve)
+        pa = sub.add_parser("attach", help=tr("подключиться к запущенному серверу anixcode serve"))
+        pa.add_argument("url", nargs="?", default="http://127.0.0.1:4096", help=tr("URL сервера"))
+        pa.add_argument("prompt", nargs="?", default="", help=tr("одноразовый запрос (иначе интерактивный режим)"))
+        pa.add_argument("--token", default="", help=tr("Bearer-токен доступа"))
+        pa.add_argument("-y", "--yes", action="store_true", help=tr("разрешать все действия без вопросов"))
+        pa.set_defaults(func=cmd_attach)
         sub.add_parser("connect", help=tr("подключить модель и API-ключ")).set_defaults(func=cmd_connect)
         sub.add_parser("models", help=tr("список моделей провайдера")).set_defaults(func=cmd_models)
     else:

@@ -29,6 +29,7 @@ class Session:
     tokens_cache_write: int = 0
     cost_usd: float = 0.0
     last_prompt_tokens: int = 0
+    message_count: int = 0
 
     def add(self, message: dict[str, Any]) -> None:
         self.messages.append(message)
@@ -61,6 +62,9 @@ class Store:
                 CREATE TABLE IF NOT EXISTS snapshots (
                     session_id TEXT, turn INT, path TEXT, existed INT, content BLOB,
                     PRIMARY KEY (session_id, turn, path));
+                CREATE TABLE IF NOT EXISTS turn_links (
+                    session_id TEXT, msg_idx INT, turn INT,
+                    PRIMARY KEY (session_id, msg_idx));
             """)
             cols = {r[1] for r in self._db.execute("PRAGMA table_info(sessions)").fetchall()}
             if "tokens_cached" not in cols:
@@ -135,6 +139,23 @@ class Store:
         with self._lock, self._db:
             self._db.execute("DELETE FROM snapshots WHERE session_id = ? AND turn = ?", (session_id, turn))
 
+    def add_turn_link(self, session_id: str, msg_idx: int, turn: int) -> None:
+        with self._lock, self._db:
+            self._db.execute("INSERT OR REPLACE INTO turn_links VALUES (?,?,?)", (session_id, msg_idx, turn))
+
+    def turn_links(self, session_id: str) -> list[tuple[int, int]]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT msg_idx, turn FROM turn_links WHERE session_id = ? ORDER BY msg_idx",
+                (session_id,),
+            ).fetchall()
+        return [(int(r[0]), int(r[1])) for r in rows]
+
+    def drop_turn_links_from(self, session_id: str, min_msg_idx: int) -> None:
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM turn_links WHERE session_id = ? AND msg_idx >= ?",
+                             (session_id, min_msg_idx))
+
     def snapshot_turns_since(self, session_id: str, min_turn: int) -> list[tuple[int, list[tuple[str, bool, bytes]]]]:
         """Return all snapshot turns >= min_turn in reverse chronological order (newest first)."""
         with self._lock:
@@ -177,19 +198,49 @@ class Store:
     def touch(self, s: Session) -> None:
         self._save_session(s)
 
-    def list(self, cwd: str | None = None, limit: int = 50) -> list[Session]:
-        q = ("SELECT id, cwd, title, model, created, updated, tokens_in, tokens_out, "
-             "tokens_cached, tokens_cache_write, cost_usd FROM sessions")
-        params: tuple[Any, ...] = ()
+    def rename(self, session_id: str, title: str) -> bool:
+        clean = " ".join(title.split())[:80]
+        if not clean:
+            return False
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "UPDATE sessions SET title = ?, updated = ? WHERE id = ?",
+                (clean, time.time(), session_id),
+            )
+        return cur.rowcount > 0
+
+    def delete(self, session_id: str) -> bool:
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+            self._db.execute("DELETE FROM snapshots WHERE session_id = ?", (session_id,))
+            self._db.execute("DELETE FROM turn_links WHERE session_id = ?", (session_id,))
+            cur = self._db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        return cur.rowcount > 0
+
+    def list(self, cwd: str | None = None, limit: int = 50, include_empty: bool = True) -> list[Session]:
+        q = (
+            "SELECT s.id, s.cwd, s.title, s.model, s.created, s.updated, s.tokens_in, s.tokens_out, "
+            "s.tokens_cached, s.tokens_cache_write, s.cost_usd, "
+            "(SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS msg_cnt "
+            "FROM sessions s"
+        )
+        clauses: list[str] = []
+        params: list[Any] = []
         if cwd:
-            q += " WHERE cwd = ?"
-            params = (cwd,)
-        q += " ORDER BY updated DESC LIMIT ?"
+            clauses.append("s.cwd = ?")
+            params.append(cwd)
+        if not include_empty:
+            clauses.append("EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id)")
+        if clauses:
+            q += " WHERE " + " AND ".join(clauses)
+        q += " ORDER BY s.updated DESC LIMIT ?"
+        params.append(limit)
         with self._lock:
-            rows = self._db.execute(q, (*params, limit)).fetchall()
+            rows = self._db.execute(q, params).fetchall()
         return [Session(id=r[0], cwd=r[1], title=r[2], model=r[3], created=r[4], updated=r[5],
                         tokens_in=r[6], tokens_out=r[7], tokens_cached=r[8] or 0,
-                        tokens_cache_write=r[9] or 0, cost_usd=float(r[10] or 0.0), store=self) for r in rows]
+                        tokens_cache_write=r[9] or 0, cost_usd=float(r[10] or 0.0),
+                        message_count=int(r[11] or 0), store=self) for r in rows]
 
     def load(self, session_id: str) -> Session | None:
         with self._lock:
@@ -202,7 +253,8 @@ class Store:
                                     (session_id,)).fetchall()
         s = Session(id=row[0], cwd=row[1], title=row[2], model=row[3], created=row[4], updated=row[5],
                     tokens_in=row[6], tokens_out=row[7], tokens_cached=row[8] or 0,
-                    tokens_cache_write=row[9] or 0, cost_usd=float(row[10] or 0.0), store=self)
+                    tokens_cache_write=row[9] or 0, cost_usd=float(row[10] or 0.0),
+                    message_count=len(msgs), store=self)
         s.messages = [json.loads(m[0]) for m in msgs]
         return s
 
